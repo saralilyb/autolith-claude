@@ -118,6 +118,84 @@ tool loop resume the same session and its prompt cache."
                  :session-id         (al::make-identifier)))
 
 
+;;;; -- Request Context --
+;;;;
+;;;; Autolith sends per-request context (agenda, notices, images) as trailing
+;;;; text that the next request omits. Meridian resumes an SDK session only
+;;;; when the new history extends the stored one, so a dropped block reads as
+;;;; rewritten history and forces a full replay with a cold cache. Meridian
+;;;; ignores <system-reminder> spans inside a text block when it hashes
+;;;; lineage, so the context is folded into the final block as a reminder.
+;;;; The resumed SDK transcript keeps earlier reminders.
+
+(defun meridian--reminder (texts)
+  "Return TEXTS as one <system-reminder> span to append to a block."
+  ;; Newlines stay inside the tags: Meridian strips only the tagged span, so
+  ;; anything outside it would still change the block's lineage hash.
+  (format nil "<system-reminder>~%~%~{~A~^~%~%~}~%</system-reminder>"
+          (mapcar (lambda (text)
+                    (uiop:frob-substrings text '("</system-reminder>")
+                                          "</system_reminder>"))
+                  texts)))
+
+(defun meridian--fold-into-block (block reminder)
+  "Append REMINDER to BLOCK's final text and return true, or NIL when BLOCK has none."
+  (let ((type (gethash "type" block)))
+    (cond
+      ((equal type "text")
+       (setf (gethash "text" block)
+             (concatenate 'string (gethash "text" block) reminder))
+       t)
+      ((equal type "tool_result")
+       (let ((content (gethash "content" block)))
+         (cond
+           ((stringp content)
+            (setf (gethash "content" block) (concatenate 'string content reminder))
+            t)
+           ((and (vectorp content) (plusp (length content)))
+            (meridian--fold-into-block (aref content (1- (length content)))
+                                       reminder))))))))
+
+(defun meridian--fold-into-request (request reminder)
+  "Append REMINDER to the final user message of REQUEST; return NIL when impossible."
+  (let* ((messages (gethash "messages" request))
+         (final    (and (plusp (length messages))
+                        (aref messages (1- (length messages)))))
+         (content  (and final
+                        (equal (gethash "role" final) "user")
+                        (gethash "content" final))))
+    (cond
+      ((stringp content)
+       (setf (gethash "content" final) (concatenate 'string content reminder))
+       t)
+      ((and (vectorp content) (plusp (length content)))
+       (meridian--fold-into-block (aref content (1- (length content))) reminder)))))
+
+(defun meridian--without-suffix (projection)
+  "Return a copy of PROJECTION with no suffix texts."
+  (make-instance 'llm:wire-request
+                 :model   (llm:wire-request-model projection)
+                 :items   (llm:wire-request-items projection)
+                 :prefix  (llm:wire-request-prefix projection)
+                 :suffix  '()
+                 :options (llm:wire-request-options projection)))
+
+(defmethod llm::provider-request-object :around
+    ((provider meridian-provider) (projection llm:wire-request) (tools vector)
+     &rest arguments &key &allow-other-keys)
+  "Fold suffix texts into the final block so Meridian can resume the session.
+Fall back to the ordinary trailing block when the final message has no text."
+  (let ((texts (remove-if-not (lambda (text) (and (stringp text) (plusp (length text))))
+                              (llm:wire-request-suffix projection))))
+    (if (null texts)
+        (call-next-method)
+        (multiple-value-bind (request volatile)
+            (apply #'call-next-method provider (meridian--without-suffix projection)
+                   tools arguments)
+          (if (meridian--fold-into-request request (meridian--reminder texts))
+              (values request (max volatile 1))
+              (call-next-method))))))
+
 ;;;; -- Health and Models --
 
 (defun meridian-get-json (path)
