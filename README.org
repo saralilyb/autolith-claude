@@ -51,6 +51,11 @@ control protocol over its stdio:
 - A request extending the previous one resumes the CLI session, so the prompt
   cache stays warm. Any other history starts a fresh session from a
   transcript written from Autolith's history.
+- The CLI adds its own context blocks (environment, model, account, date)
+  when a transcript has not announced them yet. Those blocks are saved per
+  conversation under =~/.cache/autolith-claude/announcements/= and written
+  back into rebuilt transcripts at the same position, so a rebuild sends the
+  same prompt prefix and reads it from cache.
 - Per-request context is appended as final text blocks and ignored when
   comparing histories.
 - =(reasoning-effort)= is passed as =--effort=.

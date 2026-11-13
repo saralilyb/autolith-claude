@@ -202,21 +202,36 @@ The content must match exactly: Autolith's own tool results may quote it."
                 content))))
 
 (defun claude-code--drop-placeholders (session-id)
-  "Remove placeholder tool results from SESSION-ID's transcript."
+  "Remove placeholder tool results from SESSION-ID's transcript. The CLI
+chains parallel tool calls through their results (tool_use A, result A,
+tool_use B), so children of a removed entry take over its parent."
   (let ((path (claude-code--transcript-path session-id)))
     (when (probe-file path)
-      (let* ((lines (uiop:read-file-lines path :external-format :utf-8))
-             (kept  (remove-if (lambda (raw)
-                                 (claude-code--placeholder-entry-p
-                                  (ignore-errors (argo:json-decode raw))))
-                               lines)))
-        (unless (= (length kept) (length lines))
-          (let ((temporary (make-pathname :type "tmp" :defaults path)))
-            (with-open-file (out temporary :direction :output :if-exists :supersede
-                                           :external-format :utf-8)
-              (dolist (raw kept)
-                (write-line raw out)))
-            (rename-file temporary path)))))))
+      (let* ((lines   (uiop:read-file-lines path :external-format :utf-8))
+             (entries (mapcar (lambda (raw) (ignore-errors (argo:json-decode raw))) lines))
+             (removed (make-hash-table :test 'equal)))
+        (loop for entry in entries
+              when (claude-code--placeholder-entry-p entry)
+                do (setf (gethash (gethash "uuid" entry) removed)
+                         (gethash "parentUuid" entry)))
+        (when (plusp (hash-table-count removed))
+          (flet ((surviving-parent (uuid)
+                   (loop while (and (stringp uuid) (nth-value 1 (gethash uuid removed)))
+                         do (setf uuid (gethash uuid removed)))
+                   uuid))
+            (let ((temporary (make-pathname :type "tmp" :defaults path)))
+              (with-open-file (out temporary :direction :output :if-exists :supersede
+                                             :external-format :utf-8)
+                (loop for raw in lines
+                      for entry in entries
+                      for parent = (and (hash-table-p entry) (gethash "parentUuid" entry))
+                      unless (claude-code--placeholder-entry-p entry)
+                        do (if (and (stringp parent) (nth-value 1 (gethash parent removed)))
+                               (progn (setf (gethash "parentUuid" entry)
+                                            (or (surviving-parent parent) :null))
+                                      (write-line (argo:json-encode entry) out))
+                               (write-line raw out))))
+              (rename-file temporary path))))))))
 
 
 ;;;; -- Announcements --
