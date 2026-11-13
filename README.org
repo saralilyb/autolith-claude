@@ -62,7 +62,10 @@ control protocol over its stdio:
 
 Set =AUTOLITH_CLAUDE_EXECUTABLE= when =claude= is not =~/.local/bin/claude=.
 The CLI runs in =~/.cache/autolith-claude/=; its transcripts live under
-=~/.claude/projects/-Users-...-cache-autolith-claude/=.
+=~/.claude/projects/-Users-...-cache-autolith-claude/=. Transcripts, system
+prompt files and announcement records untouched for
+=*claude-code-retention-days*= (3) are deleted in the background, at most
+every six hours.
 
 #+begin_src lisp
 (model "claude-code/claude-opus-5-5")

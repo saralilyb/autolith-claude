@@ -584,6 +584,51 @@ control requests. Record SESSION's resume point when the reply completed."
               (warn "claude-code: announcements not recorded: ~A" condition))))))))
 
 
+;;;; -- Pruning --
+;;;;
+;;;; Every Autolith conversation and inference frame gets its own CLI session,
+;;;; so transcripts, system prompt files and announcement records pile up.
+;;;; Their prompt cache lives one hour; after a few days they only cost disk.
+
+(defparameter *claude-code-retention-days* 3
+  "Days an untouched CLI transcript, system prompt or announcement record is kept.")
+
+(defvar *claude-code-last-prune* 0
+  "Universal time of the last pruning pass.")
+
+(defun claude-code-prune (&key (days *claude-code-retention-days*))
+  "Delete CLI state untouched for DAYS days, except files of live sessions.
+Return the number of files deleted."
+  (let ((cutoff (- (get-universal-time) (* days 86400)))
+        (live   (make-hash-table :test 'equal))
+        (count  0))
+    (maphash (lambda (conversation session)
+               (setf (gethash (claude-code-session-id session) live) t
+                     (gethash conversation live) t))
+             *claude-code-sessions*)
+    (dolist (pattern (list (merge-pathnames "*.jsonl" (claude-code--project-directory
+                                                       *claude-code-directory*))
+                           (merge-pathnames "*.system.txt" *claude-code-directory*)
+                           (merge-pathnames "announcements/*.json" *claude-code-directory*))
+             count)
+      (dolist (path (directory pattern))
+        (let ((key (pathname-name path)))
+          ;; "ID.system.txt" parses as name "ID.system".
+          (when (uiop:string-suffix-p key ".system")
+            (setf key (subseq key 0 (- (length key) 7))))
+          (when (and (not (gethash key live))
+                     (< (or (file-write-date path) cutoff) cutoff))
+            (when (ignore-errors (delete-file path))
+              (incf count))))))))
+
+(defun claude-code--maybe-prune ()
+  "Prune in the background at most every six hours."
+  (when (> (- (get-universal-time) *claude-code-last-prune*) (* 6 3600))
+    (setf *claude-code-last-prune* (get-universal-time))
+    (sb-thread:make-thread (lambda () (ignore-errors (claude-code-prune)))
+                           :name "claude-code prune")))
+
+
 ;;;; -- Request --
 
 (defun claude-code--log-rejected-request (request conversation-id)
@@ -627,6 +672,8 @@ control requests. Record SESSION's resume point when the reply completed."
                (when (plusp (length system))
                  (merge-pathnames (format nil "~A.system.txt" id) *claude-code-directory*))))
         (ensure-directories-exist *claude-code-directory*)
+        (unless live
+          (claude-code--maybe-prune))
         (when system-file
           (with-open-file (out system-file :direction :output :if-exists :supersede
                                            :external-format :utf-8)
