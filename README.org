@@ -34,3 +34,33 @@ Then select a model:
 #+end_src
 
 =(auth "meridian")= reports Meridian's version, plan and account.
+
+* Claude Code
+
+The =claude-code= provider needs no proxy. Each request runs the logged-in
+=claude= CLI with stream-json input and output and speaks the Agent SDK
+control protocol over its stdio:
+
+- Autolith's tools are served by an in-process MCP server; the model sees
+  them as =mcp__al__NAME= and Autolith sees its own names.
+- =--max-turns 1= stops the CLI at the tool boundary. The CLI's placeholder
+  tool result is removed from its transcript, and the next request resumes
+  with =--resume-session-at= and Autolith's real results.
+- The CLI's =stream_event= lines are Anthropic SSE events, relayed through a
+  pipe to Autolith's Anthropic stream parser.
+- A request extending the previous one resumes the CLI session, so the prompt
+  cache stays warm. Any other history starts a fresh session from a
+  transcript written from Autolith's history.
+- Per-request context is appended as final text blocks and ignored when
+  comparing histories.
+- =(reasoning-effort)= is passed as =--effort=.
+
+Set =AUTOLITH_CLAUDE_EXECUTABLE= when =claude= is not =~/.local/bin/claude=.
+The CLI runs in =~/.cache/autolith-claude/=; its transcripts live under
+=~/.claude/projects/-Users-...-cache-autolith-claude/=.
+
+#+begin_src lisp
+(model "claude-code/claude-opus-5-5")
+#+end_src
+
+=(auth "claude-code")= reports the CLI version.

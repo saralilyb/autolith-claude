@@ -1,0 +1,635 @@
+(in-package #:autolith-claude)
+
+;;;; Claude subscription models through the Claude Code CLI, without a proxy.
+;;;;
+;;;; Each request runs `claude -p` with stream-json input and output and speaks
+;;;; the Agent SDK control protocol on its stdio:
+;;;;
+;;;; - Autolith's tools are served by an in-process ("sdk") MCP server named
+;;;;   *CLAUDE-CODE-TOOL-SERVER*. The model sees them as mcp__al__NAME; the
+;;;;   prefix is removed before Autolith sees a tool call.
+;;;; - --max-turns 1 stops the CLI at the tool boundary. Its tools/call request
+;;;;   gets a placeholder, which the next request rewinds with
+;;;;   --resume-session-at before sending Autolith's real tool results.
+;;;; - The CLI's stream_event lines are raw Anthropic SSE events. A pump thread
+;;;;   writes them into a pipe that Autolith's Anthropic stream parser reads
+;;;;   like an HTTP response body.
+;;;;
+;;;; Sessions: a request whose history extends the previous request of the same
+;;;; conversation resumes the CLI session and sends only the new user message,
+;;;; so the prompt cache stays warm. Any other history (first request after a
+;;;; restart, compaction, edits) starts a fresh session from a transcript
+;;;; written from Autolith's own history.
+
+(defparameter *claude-executable*
+  (or (uiop:getenv "AUTOLITH_CLAUDE_EXECUTABLE")
+      (namestring (merge-pathnames ".local/bin/claude" (user-homedir-pathname))))
+  "The Claude Code CLI.")
+
+(defparameter *claude-code-directory*
+  (merge-pathnames ".cache/autolith-claude/" (user-homedir-pathname))
+  "Working directory of CLI processes. It holds the system prompt files; the
+CLI keeps transcripts under ~/.claude/projects/.")
+
+(defparameter *claude-code-tool-server* "al"
+  "Name of the in-process MCP server carrying Autolith's tools.")
+
+(defparameter *claude-code-timeout* 1800
+  "Seconds one CLI process may run before it is killed.")
+
+(defparameter *claude-code-transcript-version* "2.1.321"
+  "Claude Code version recorded in written transcripts.")
+
+(defparameter *claude-code-efforts* '("low" "medium" "high" "xhigh" "max")
+  "Reasoning efforts passed to the CLI's --effort.")
+
+(defparameter *claude-code-suffix-key* "x_autolith_suffix_blocks"
+  "Private request key: the count of per-request context blocks at the end of
+the final message. It is read locally and never sent.")
+
+(defun jobj (&rest keys-and-values)
+  "Return a JSON object built from alternating KEYS-AND-VALUES."
+  (apply #'llm::json-object keys-and-values))
+
+(defun claude-code--tool-prefix ()
+  (format nil "mcp__~A__" *claude-code-tool-server*))
+
+(defun uuid4 ()
+  "Return a random RFC 4122 version 4 UUID string."
+  (let ((bytes (make-array 16 :element-type '(unsigned-byte 8))))
+    (with-open-file (random "/dev/urandom" :element-type '(unsigned-byte 8))
+      (read-sequence bytes random))
+    (setf (aref bytes 6) (logior #x40 (logand (aref bytes 6) #x0f))
+          (aref bytes 8) (logior #x80 (logand (aref bytes 8) #x3f)))
+    (flet ((hex (start end)
+             (format nil "~(~{~2,'0x~}~)" (coerce (subseq bytes start end) 'list))))
+      (format nil "~A-~A-~A-~A-~A"
+              (hex 0 4) (hex 4 6) (hex 6 8) (hex 8 10) (hex 10 16)))))
+
+
+;;;; -- JSON Content --
+
+(defun claude-code--json-vector-p (value)
+  (and (vectorp value) (not (stringp value))))
+
+(defun claude-code--copy (value &key prefix-tool-names)
+  "Copy JSON VALUE without cache_control keys.
+With PREFIX-TOOL-NAMES, tool_use names gain the MCP prefix the model uses."
+  (cond
+    ((hash-table-p value)
+     (let ((copy (make-hash-table :test 'equal)))
+       (maphash (lambda (key item)
+                  (unless (equal key "cache_control")
+                    (setf (gethash key copy)
+                          (claude-code--copy item :prefix-tool-names prefix-tool-names))))
+                value)
+       (when (and prefix-tool-names
+                  (equal (gethash "type" copy) "tool_use")
+                  (stringp (gethash "name" copy)))
+         (setf (gethash "name" copy)
+               (concatenate 'string (claude-code--tool-prefix) (gethash "name" copy))))
+       copy))
+    ((claude-code--json-vector-p value)
+     (map 'vector (lambda (item)
+                    (claude-code--copy item :prefix-tool-names prefix-tool-names))
+          value))
+    (t value)))
+
+(defun claude-code--blocks (content)
+  "Return message CONTENT as a vector of blocks."
+  (if (stringp content)
+      (vector (jobj "type" "text" "text" content))
+      content))
+
+(defun claude-code--digest (message &optional (drop 0))
+  "Return a digest of MESSAGE's role and content, ignoring cache markers and
+the final DROP blocks."
+  (let* ((blocks (claude-code--blocks (gethash "content" message)))
+         (kept   (subseq blocks 0 (max 0 (- (length blocks) drop)))))
+    (format nil "~(~{~2,'0x~}~)"
+            (coerce (sb-md5:md5sum-string
+                     (argo:json-encode
+                      (vector (gethash "role" message) (claude-code--copy kept)))
+                     :external-format :utf-8)
+                    'list))))
+
+(defun claude-code--digests (messages suffix-blocks)
+  "Digest every message; the final one excludes SUFFIX-BLOCKS context blocks."
+  (let ((last (1- (length messages))))
+    (map 'vector #'identity
+         (loop for message across messages
+               for index from 0
+               collect (claude-code--digest message (if (= index last) suffix-blocks 0))))))
+
+
+;;;; -- Sessions --
+
+(defstruct claude-code-session
+  "CLI session state of one Autolith conversation."
+  (id          (uuid4) :type string)
+  ;; Final assistant entry of the last good request, where the next resumes.
+  (resume-uuid nil)
+  ;; Message digests of that request.
+  (digests     #())
+  ;; Pump thread of the running request.
+  (thread      nil))
+
+(defvar *claude-code-sessions* (make-hash-table :test 'equal :synchronized t)
+  "Conversation identifier to CLAUDE-CODE-SESSION.")
+
+(defun claude-code--await (session)
+  "Wait until SESSION's previous CLI process has finished."
+  (let ((thread (claude-code-session-thread session)))
+    (when thread
+      (sb-thread:join-thread thread :default nil :timeout *claude-code-timeout*))))
+
+(defun claude-code--continuation (session messages digests)
+  "Return the single new user message when MESSAGES extend SESSION's last
+request by Autolith's copy of the reply and one user message, else NIL."
+  (let* ((stored (and session
+                      (claude-code-session-resume-uuid session)
+                      (claude-code-session-digests session)))
+         (count  (length stored)))
+    (when (and stored
+               (= (length messages) (+ count 2))
+               (every #'string= stored (subseq digests 0 count))
+               (equal (gethash "role" (aref messages count)) "assistant"))
+      (aref messages (1+ count)))))
+
+(defun claude-code--project-directory (directory)
+  "Return the ~/.claude/projects directory holding DIRECTORY's transcripts."
+  (let ((path (string-right-trim "/" (namestring (truename directory)))))
+    (merge-pathnames
+     (format nil ".claude/projects/~A/"
+             (substitute-if #\- (lambda (c) (not (alphanumericp c))) path))
+     (user-homedir-pathname))))
+
+(defun claude-code--stop-reason (content)
+  (if (and (claude-code--json-vector-p content)
+           (some (lambda (block) (equal (gethash "type" block) "tool_use")) content))
+      "tool_use"
+      "end_turn"))
+
+(defparameter *claude-code-placeholder* "Autolith executes this call (placeholder 5d81b0c4)."
+  "The CLI's own result for a forwarded tool call. Removed from the transcript
+after each request, since the CLI replays sibling tool results of one tool_use.")
+
+(defun claude-code--transcript-path (session-id)
+  (merge-pathnames (format nil "~A.jsonl" session-id)
+                   (claude-code--project-directory *claude-code-directory*)))
+
+(defun claude-code--placeholder-entry-p (entry)
+  "Return true when transcript ENTRY is the CLI's placeholder tool result."
+  (let* ((message (and (hash-table-p entry)
+                       (equal (gethash "type" entry) "user")
+                       (gethash "message" entry)))
+         (content (and (hash-table-p message) (gethash "content" message))))
+    (and (claude-code--json-vector-p content)
+         (plusp (length content))
+         (every (lambda (block)
+                  (and (equal (gethash "type" block) "tool_result")
+                       (search *claude-code-placeholder*
+                               (argo:json-encode (gethash "content" block)))))
+                content))))
+
+(defun claude-code--drop-placeholders (session-id)
+  "Remove placeholder tool results from SESSION-ID's transcript."
+  (let ((path (claude-code--transcript-path session-id)))
+    (when (probe-file path)
+      (let* ((lines (uiop:read-file-lines path :external-format :utf-8))
+             (kept  (remove-if (lambda (raw)
+                                 (claude-code--placeholder-entry-p
+                                  (ignore-errors (argo:json-decode raw))))
+                               lines)))
+        (unless (= (length kept) (length lines))
+          (let ((temporary (make-pathname :type "tmp" :defaults path)))
+            (with-open-file (out temporary :direction :output :if-exists :supersede
+                                           :external-format :utf-8)
+              (dolist (raw kept)
+                (write-line raw out)))
+            (rename-file temporary path)))))))
+
+(defun claude-code--write-transcript (session-id model history)
+  "Write HISTORY as the CLI transcript of SESSION-ID and return its pathname."
+  (let* ((cwd    (string-right-trim "/" (namestring (truename *claude-code-directory*))))
+         (path   (merge-pathnames (format nil "~A.jsonl" session-id)
+                                  (claude-code--project-directory *claude-code-directory*)))
+         (parent :null))
+    (ensure-directories-exist path)
+    (with-open-file (out path :direction :output :if-exists :supersede
+                              :external-format :utf-8)
+      (loop for message across history
+            for index from 0
+            for uuid    = (uuid4)
+            for role    = (gethash "role" message)
+            for content = (claude-code--copy (gethash "content" message)
+                                             :prefix-tool-names t)
+            do (write-line
+                (argo:json-encode
+                 (jobj "parentUuid"  parent
+                       "isSidechain" (argo:json-false)
+                       "type"        role
+                       "message"     (if (equal role "assistant")
+                                         (jobj "id"            (format nil "msg_autolith_~D" index)
+                                               "type"          "message"
+                                               "role"          "assistant"
+                                               "model"         model
+                                               "content"       content
+                                               "stop_reason"   (claude-code--stop-reason content)
+                                               "stop_sequence" :null
+                                               "usage"         (jobj "input_tokens" 0
+                                                                     "output_tokens" 0))
+                                         (jobj "role" role "content" content))
+                       "uuid"        uuid
+                       "timestamp"   (format nil "2026-01-01T00:00:~2,'0D.~3,'0DZ"
+                                             (mod (floor index 1000) 60) (mod index 1000))
+                       "userType"    "external"
+                       "cwd"         cwd
+                       "sessionId"   session-id
+                       "version"     *claude-code-transcript-version*))
+                out)
+               (setf parent uuid)))
+    path))
+
+
+;;;; -- Process --
+
+(defun claude-code--environment ()
+  "The CLI environment: no API key overrides and no implicit attachments."
+  (append (list "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "DISABLE_AUTOUPDATER=1")
+          (remove-if (lambda (entry)
+                       (some (lambda (prefix) (uiop:string-prefix-p prefix entry))
+                             '("ANTHROPIC_" "CLAUDECODE" "CLAUDE_CODE_ENTRYPOINT"
+                               "CLAUDE_CODE_DISABLE_ATTACHMENTS")))
+                     (sb-ext:posix-environ))))
+
+(defun claude-code--system-text (request)
+  "Join the request's system blocks into one prompt."
+  (let ((system (gethash "system" request)))
+    (cond
+      ((stringp system) system)
+      ((claude-code--json-vector-p system)
+       (format nil "~{~A~^~%~%~}"
+               (loop for block across system
+                     for text = (gethash "text" block)
+                     when (stringp text) collect text)))
+      (t ""))))
+
+(defun claude-code--arguments (&key model effort session-id launch resume-uuid system-file)
+  "Return the CLI arguments for one request."
+  (append
+   (list "-p" "--output-format" "stream-json" "--verbose"
+         "--input-format" "stream-json" "--include-partial-messages"
+         "--model" model "--max-turns" "1" "--tools" ""
+         "--setting-sources=" "--strict-mcp-config"
+         "--mcp-config" (argo:json-encode
+                         (jobj "mcpServers"
+                               (jobj *claude-code-tool-server*
+                                     (jobj "type" "sdk" "name" *claude-code-tool-server*))))
+         "--permission-mode" "bypassPermissions")
+   (when system-file
+     (list "--system-prompt-file" (namestring system-file)))
+   (when (member effort *claude-code-efforts* :test #'equal)
+     (list "--effort" effort))
+   (ecase launch
+     (:new    (list "--session-id" session-id))
+     (:replay (list "--resume" session-id))
+     (:resume (list "--resume" session-id "--resume-session-at" resume-uuid)))))
+
+(defun claude-code--mcp-tools (request)
+  "Return the request's tool declarations in MCP tools/list form."
+  (let ((tools (gethash "tools" request)))
+    (if (claude-code--json-vector-p tools)
+        (map 'vector (lambda (tool)
+                       (jobj "name"        (gethash "name" tool)
+                             "description" (or (gethash "description" tool) "")
+                             "inputSchema" (or (gethash "input_schema" tool)
+                                               (jobj "type" "object"))))
+             tools)
+        #())))
+
+(defun claude-code--send (stream object)
+  (write-string (argo:json-encode object) stream)
+  (terpri stream)
+  (finish-output stream))
+
+(defun claude-code--mcp-reply (message tools)
+  "Answer one JSON-RPC MESSAGE addressed to the tool server."
+  (let ((method (gethash "method" message)))
+    (jobj "jsonrpc" "2.0"
+          "id"      (or (gethash "id" message) 0)
+          "result"
+          (cond
+            ((equal method "initialize")
+             (jobj "protocolVersion" "2025-06-18"
+                   "capabilities"    (jobj "tools" (jobj))
+                   "serverInfo"      (jobj "name" "autolith" "version" "1")))
+            ((equal method "tools/list")
+             (jobj "tools" tools))
+            ((equal method "tools/call")
+             ;; --max-turns 1 ends the process after this; the next request
+             ;; rewinds past it and supplies Autolith's real result.
+             (jobj "content" (vector (jobj "type" "text"
+                                           "text" *claude-code-placeholder*))))
+            (t (jobj))))))
+
+(defun claude-code--answer-control (stdin line tools)
+  "Answer one control_request LINE from the CLI."
+  (let ((request (gethash "request" line)))
+    (claude-code--send
+     stdin
+     (jobj "type" "control_response"
+           "response"
+           (jobj "subtype"    "success"
+                 "request_id" (gethash "request_id" line)
+                 "response"
+                 (if (equal (gethash "subtype" request) "mcp_message")
+                     (jobj "mcp_response"
+                           (claude-code--mcp-reply (gethash "message" request) tools))
+                     (jobj)))))))
+
+
+;;;; -- SSE Pump --
+
+(defun claude-code--pipe ()
+  "Return a character input stream and output stream joined by an OS pipe."
+  (multiple-value-bind (read-fd write-fd) (sb-posix:pipe)
+    (values (sb-sys:make-fd-stream read-fd :input t :external-format :utf-8
+                                           :buffering :full :auto-close t)
+            (sb-sys:make-fd-stream write-fd :output t :external-format :utf-8
+                                            :buffering :full :auto-close t))))
+
+(defun claude-code--sse (stream type data)
+  (format stream "event: ~A~%data: ~A~%~%" type (argo:json-encode data))
+  (finish-output stream))
+
+(defun claude-code--unprefix-tool (event)
+  "Remove the MCP prefix from a tool_use block start EVENT."
+  (let ((block (gethash "content_block" event)))
+    (when (and (hash-table-p block) (equal (gethash "type" block) "tool_use"))
+      (let ((name (gethash "name" block)) (prefix (claude-code--tool-prefix)))
+        (when (and (stringp name) (uiop:string-prefix-p prefix name))
+          (setf (gethash "name" block) (subseq name (length prefix))))))))
+
+(defun claude-code--failure-text (result)
+  (if (hash-table-p result)
+      (let ((text   (gethash "result" result))
+            (errors (gethash "errors" result)))
+        (cond
+          ((and (stringp text) (plusp (length text))) text)
+          ((claude-code--json-vector-p errors) (format nil "~{~A~^; ~}" (coerce errors 'list)))
+          (t (format nil "Claude Code ended with ~A." (gethash "subtype" result)))))
+      "Claude Code exited without a response."))
+
+(defun claude-code--pump (session process tools writer digests)
+  "Relay the CLI's top-level stream events to WRITER as SSE and answer its
+control requests. Record SESSION's resume point when the reply completed."
+  (let ((stdin     (sb-ext:process-input process))
+        (stdout    (sb-ext:process-output process))
+        (open-p    t)
+        (stopped-p nil)
+        (last-uuid nil)
+        (result    nil)
+        (timer     (sb-ext:make-timer (lambda () (ignore-errors (sb-ext:process-kill process 9)))
+                                      :name "claude-code timeout" :thread t)))
+    (labels ((emit (type data)
+               (when open-p
+                 (handler-case (claude-code--sse writer type data)
+                   (error () (setf open-p nil)))))
+             (close-writer ()
+               (when open-p
+                 (setf open-p nil)
+                 (ignore-errors (close writer)))))
+      (sb-ext:schedule-timer timer *claude-code-timeout*)
+      (unwind-protect
+           (loop for raw = (read-line stdout nil)
+                 while raw
+                 do (let ((line (ignore-errors (argo:json-decode raw))))
+                      (when (hash-table-p line)
+                        (let ((type      (gethash "type" line))
+                              (top-level (not (stringp (gethash "parent_tool_use_id" line)))))
+                          (cond
+                            ((equal type "control_request")
+                             (claude-code--answer-control stdin line tools))
+                            ((and (equal type "stream_event") top-level (not stopped-p))
+                             (let* ((event      (gethash "event" line))
+                                    (event-type (gethash "type" event)))
+                               (when (equal event-type "content_block_start")
+                                 (claude-code--unprefix-tool event))
+                               (emit event-type event)
+                               (when (equal event-type "message_stop")
+                                 (setf stopped-p t)
+                                 (close-writer))))
+                            ((and (equal type "assistant") top-level)
+                             ;; The final entry of the reply is where the next
+                             ;; request resumes.
+                             (setf last-uuid (gethash "uuid" line)))
+                            ((equal type "result")
+                             (setf result line)
+                             (return)))))))
+        (sb-ext:unschedule-timer timer)
+        (unless stopped-p
+          (emit "error" (jobj "type" "error"
+                              "error" (jobj "type" "api_error"
+                                            "message" (claude-code--failure-text result)))))
+        (close-writer)
+        (ignore-errors (close stdin))
+        (sb-ext:process-wait process)
+        (ignore-errors (claude-code--drop-placeholders (claude-code-session-id session)))
+        (ignore-errors (close stdout))
+        (when (and stopped-p last-uuid result
+                   (member (gethash "subtype" result) '("success" "error_max_turns")
+                           :test #'equal))
+          (setf (claude-code-session-resume-uuid session) last-uuid
+                (claude-code-session-digests session)     digests))))))
+
+
+;;;; -- Request --
+
+(defun claude-code-open-stream (request conversation-id &key effort)
+  "Run REQUEST through the CLI and return an SSE character stream."
+  (let* ((messages (gethash "messages" request))
+         (count    (length messages)))
+    (unless (and (plusp count)
+                 (equal (gethash "role" (aref messages (1- count))) "user"))
+      (error "Claude Code requests must end with a user message."))
+    (let ((previous (gethash conversation-id *claude-code-sessions*)))
+      (when previous
+        (claude-code--await previous))
+      (let* ((model    (gethash "model" request))
+             (digests  (claude-code--digests
+                        messages (or (gethash *claude-code-suffix-key* request) 0)))
+             (live     (claude-code--continuation previous messages digests))
+             (session  (if live previous (make-claude-code-session)))
+             (resume   (claude-code-session-resume-uuid session))
+             (launch   (cond (live :resume) ((> count 1) :replay) (t :new)))
+             (id       (claude-code-session-id session))
+             (system   (claude-code--system-text request))
+             (system-file
+               (when (plusp (length system))
+                 (merge-pathnames (format nil "~A.system.txt" id) *claude-code-directory*))))
+        (ensure-directories-exist *claude-code-directory*)
+        (when system-file
+          (with-open-file (out system-file :direction :output :if-exists :supersede
+                                           :external-format :utf-8)
+            (write-string system out)))
+        (when (eq launch :replay)
+          (claude-code--write-transcript id model (subseq messages 0 (1- count))))
+        (setf (claude-code-session-resume-uuid session) nil
+              (gethash conversation-id *claude-code-sessions*) session)
+        (let ((process (sb-ext:run-program
+                        *claude-executable*
+                        (claude-code--arguments :model model :effort effort
+                                                :session-id id :launch launch
+                                                :resume-uuid resume
+                                                :system-file system-file)
+                        :wait nil :input :stream :output :stream :error nil
+                        :external-format :utf-8
+                        :directory (namestring *claude-code-directory*)
+                        :environment (claude-code--environment)))
+              (tools (claude-code--mcp-tools request)))
+          (let ((stdin (sb-ext:process-input process)))
+            (claude-code--send stdin
+                               (jobj "type" "control_request"
+                                     "request_id" (format nil "init-~A" (uuid4))
+                                     "request" (jobj "subtype" "initialize"
+                                                     "hooks" (jobj)
+                                                     "sdkMcpServers"
+                                                     (vector *claude-code-tool-server*))))
+            (claude-code--send stdin
+                               (jobj "type" "user"
+                                     "message" (jobj "role" "user"
+                                                     "content" (claude-code--copy
+                                                                (gethash "content"
+                                                                         (aref messages (1- count)))))
+                                     "parent_tool_use_id" :null)))
+          (multiple-value-bind (reader writer) (claude-code--pipe)
+            (setf (claude-code-session-thread session)
+                  (sb-thread:make-thread
+                   (lambda () (claude-code--pump session process tools writer digests))
+                   :name (format nil "claude-code ~A" conversation-id)))
+            reader))))))
+
+
+;;;; -- Provider --
+
+(defclass claude-code-credential-source (rfc:credential-source)
+  ()
+  (:documentation "A placeholder credential: the CLI holds the Claude login."))
+
+(defmethod rfc:credential-source-label ((source claude-code-credential-source))
+  "Claude Code")
+
+(defmethod rfc:credential-source-pathname ((source claude-code-credential-source))
+  (merge-pathnames ".claude/" (user-homedir-pathname)))
+
+(defmethod rfc:credential-source-load ((source claude-code-credential-source))
+  ;; Autolith redacts credential values from tool traffic, so both must be
+  ;; strings that never occur in ordinary text.
+  (make-instance 'rfc:oauth-credentials
+                 :access-token  "x-claude-code-local-5d81b0c4"
+                 :refresh-token nil
+                 :id-token      nil
+                 :account-id    "x-claude-code-account-5d81b0c4"
+                 :expires-at    nil
+                 :source-path   (rfc:credential-source-pathname source)))
+
+(defmethod rfc:credential-source-save ((source claude-code-credential-source) credentials)
+  (declare (ignore credentials))
+  nil)
+
+(defclass claude-code-credential-manager (al::credential-manager rfc:static-credential-manager)
+  ()
+  (:documentation "A never-refreshing placeholder credential manager."))
+
+(defmethod al::credential-manager-provider-label ((manager claude-code-credential-manager))
+  "Claude Code")
+
+(defclass claude-code-provider (al::anthropic-api-key-provider)
+  ()
+  (:documentation "Claude Messages through the Claude Code CLI on a Claude subscription."))
+
+(defmethod llm:provider-account-label ((provider claude-code-provider))
+  "Claude subscription (Claude Code)")
+
+(defmethod al::provider-model-price ((provider claude-code-provider) configuration)
+  "Subscription usage has no per-token price."
+  (declare (ignore configuration))
+  (llm:make-model-price :input 0 :cache-read 0 :cache-write 0 :output 0
+                        :source "Claude subscription via Claude Code"))
+
+(defmethod llm::provider-request-object :around
+    ((provider claude-code-provider) (projection llm:wire-request) (tools vector)
+     &rest arguments &key &allow-other-keys)
+  "Append per-request context as final text blocks and count them, so session
+continuity can ignore context that the next request omits."
+  (let ((texts (remove-if-not (lambda (text) (and (stringp text) (plusp (length text))))
+                              (llm:wire-request-suffix projection))))
+    (if (null texts)
+        (call-next-method)
+        (multiple-value-bind (request volatile)
+            (apply #'call-next-method provider (meridian--without-suffix projection)
+                   tools arguments)
+          (let* ((messages (gethash "messages" request))
+                 (final    (and (plusp (length messages))
+                                (aref messages (1- (length messages))))))
+            (if (and final (equal (gethash "role" final) "user"))
+                (progn
+                  (setf (gethash "content" final)
+                        (concatenate 'vector
+                                     (claude-code--blocks (gethash "content" final))
+                                     (map 'vector (lambda (text) (jobj "type" "text" "text" text))
+                                          texts))
+                        (gethash *claude-code-suffix-key* request) (length texts))
+                  (values request (max volatile 1)))
+                (call-next-method)))))))
+
+(defmethod al::provider-open-response-stream
+    ((provider claude-code-provider) (request hash-table) &key credentials conversation)
+  "Run REQUEST through the Claude Code CLI and return its SSE stream."
+  (declare (ignore credentials))
+  (let ((effort (setinka:config :reasoning-effort (llm:provider-configuration provider))))
+    (values (claude-code-open-stream request (al::conversation-identifier conversation)
+                                     :effort (and (stringp effort) effort))
+            200
+            (make-hash-table :test 'equal))))
+
+(defun claude-code-provider-create (configuration &key reasoning-summaries-p)
+  "Registration factory: create a Claude Code provider for CONFIGURATION."
+  (declare (ignore reasoning-summaries-p))
+  (let ((source (make-instance 'claude-code-credential-source)))
+    (make-instance 'claude-code-provider
+                   :configuration      configuration
+                   :credential-manager (make-instance 'claude-code-credential-manager
+                                                      :primary-source   source
+                                                      :bootstrap-source source)
+                   :session-id         (al::make-identifier))))
+
+(defun claude-code-authenticate (provider &key stream open-browser-p)
+  "Report the CLI's version; `claude login` owns the Claude login."
+  (declare (ignore provider open-browser-p))
+  (let ((version (string-trim '(#\Space #\Newline)
+                              (uiop:run-program (list *claude-executable* "--version")
+                                                :output :string))))
+    (format (or stream *standard-output*) "~&Claude Code ~A at ~A~%" version *claude-executable*)
+    "claude-code"))
+
+(defparameter *claude-code-models*
+  (let ((efforts '("low" "medium" "high" "xhigh" "max")))
+    (loop for (name window) in '(("claude-opus-5-5"   1000000) ("claude-opus-5"     1000000)
+                                 ("claude-opus-4-8"   1000000) ("claude-sonnet-5-5" 1000000)
+                                 ("claude-sonnet-5"   1000000) ("claude-sonnet-4-6" 200000)
+                                 ("claude-fable-5-1"  1000000) ("claude-haiku-5-5"  1000000)
+                                 ("claude-haiku-4-5"  200000))
+          collect (list :name name :context-window window :reasoning-efforts efforts)))
+  "Models offered through the CLI, from Meridian's /v1/models on 2026-11-12.")
+
+(al::register-provider
+ "claude-code"
+ :description   "Claude subscription through the Claude Code CLI"
+ :family        :anthropic
+ :protocol      :messages
+ :endpoint      (concatenate 'string "file://" *claude-executable*)
+ :models        *claude-code-models*
+ :factory       #'claude-code-provider-create
+ :authenticator #'claude-code-authenticate)
