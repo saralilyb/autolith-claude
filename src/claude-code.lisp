@@ -361,7 +361,7 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
                         "sessionId"   session-id
                         "version"     *claude-code-transcript-version*)))
         (announce (lambda (at) (>= at (length history))))))
-    path))
+    (values path (unless (eq parent :null) parent))))
 
 
 ;;;; -- Process --
@@ -409,8 +409,9 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
      (list "--effort" effort))
    (ecase launch
      (:new    (list "--session-id" session-id))
-     (:replay (list "--resume" session-id))
-     (:resume (list "--resume" session-id "--resume-session-at" resume-uuid)))))
+    ((:replay :resume)
+     (append (list "--resume" session-id)
+             (when resume-uuid (list "--resume-session-at" resume-uuid)))))))
 
 (defun claude-code--mcp-tools (request)
   "Return the request's tool declarations in MCP tools/list form."
@@ -598,9 +599,13 @@ control requests. Record SESSION's resume point when the reply completed."
                                            :external-format :utf-8)
             (write-string system out)))
         (when (eq launch :replay)
-          (claude-code--write-transcript
-           id model (subseq messages 0 (1- count))
-           (claude-code--stored-announcements conversation-id digests (1- count))))
+          ;; Resuming at the transcript's last entry keeps the CLI from
+          ;; answering a final tool_use with an "interrupted" result before
+          ;; Autolith's real results arrive.
+          (setf resume (nth-value 1 (claude-code--write-transcript
+                                     id model (subseq messages 0 (1- count))
+                                     (claude-code--stored-announcements
+                                      conversation-id digests (1- count))))))
         (setf (claude-code-session-resume-uuid session) nil
               (gethash conversation-id *claude-code-sessions*) session)
         (let ((process (sb-ext:run-program
