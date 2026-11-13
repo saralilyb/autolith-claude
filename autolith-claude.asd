@@ -9,4 +9,5 @@
                 :components ((:file "package")
                              (:file "meridian")
                               (:file "claude-code")
-                              (:file "token-estimate")))))
+                              (:file "token-estimate")
+                              (:file "web")))))

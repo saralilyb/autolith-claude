@@ -72,3 +72,18 @@ every six hours.
 #+end_src
 
 =(auth "claude-code")= reports the CLI version.
+
+* Web search
+
+Autolith's =web.run= normally asks the model provider's own search endpoint,
+which only the ChatGPT and Grok subscriptions offer. With any other provider,
+=src/web.lisp= serves it from self-hosted backends instead:
+
+- =search_query= through SearXNG (=domains= become =site:= terms, =recency=
+  becomes a time range),
+- =open=, =find= and =click= through Firecrawl's =/v1/scrape=, with each page
+  cached per conversation.
+
+The backends come from the Hermes agent profiles listed in
+=*web-backend-env-files*= (=SEARXNG_URL=, =FIRECRAWL_API_URL=,
+=FIRECRAWL_API_KEY=), read at call time and tried in order.
