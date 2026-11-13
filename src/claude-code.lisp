@@ -586,13 +586,31 @@ control requests. Record SESSION's resume point when the reply completed."
 
 ;;;; -- Request --
 
+(defun claude-code--log-rejected-request (request conversation-id)
+  "Append the shape of REQUEST and the calling backtrace to the rejection log."
+  (let ((path (merge-pathnames "rejected-requests.log" *claude-code-directory*)))
+    (ensure-directories-exist path)
+    (with-open-file (out path :direction :output :if-exists :append
+                              :if-does-not-exist :create :external-format :utf-8)
+      (let ((*print-length* 40) (*print-level* 4))
+        (format out "~&=== ~A conversation ~A model ~A suffix ~A~%roles (last 6): ~S~%"
+                (get-universal-time) conversation-id (gethash "model" request)
+                (gethash *claude-code-suffix-key* request)
+                (let ((roles (map 'list (lambda (m) (gethash "role" m))
+                                  (gethash "messages" request))))
+                  (last roles 6)))
+        (sb-debug:print-backtrace :stream out :count 60)
+        (terpri out)))))
+
 (defun claude-code-open-stream (request conversation-id &key effort)
   "Run REQUEST through the CLI and return an SSE character stream."
   (let* ((messages (gethash "messages" request))
          (count    (length messages)))
     (unless (and (plusp count)
                  (equal (gethash "role" (aref messages (1- count))) "user"))
-      (error "Claude Code requests must end with a user message."))
+      (ignore-errors (claude-code--log-rejected-request request conversation-id))
+      (error "Claude Code requests must end with a user message (logged in ~A)."
+             (merge-pathnames "rejected-requests.log" *claude-code-directory*)))
     (let ((previous (gethash conversation-id *claude-code-sessions*)))
       (when previous
         (claude-code--await previous))
