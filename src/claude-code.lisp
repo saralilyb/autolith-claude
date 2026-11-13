@@ -522,6 +522,9 @@ control requests. Record SESSION's resume point when the reply completed."
         (stopped-p nil)
         (last-uuid nil)
         (message-id nil)
+        (pending-id nil)
+        (held       '())
+        (visible-p  nil)
         (result    nil)
         (timer     (sb-ext:make-timer (lambda () (ignore-errors (sb-ext:process-kill process 9)))
                                       :name "claude-code timeout" :thread t)))
@@ -545,16 +548,35 @@ control requests. Record SESSION's resume point when the reply completed."
                             ((equal type "control_request")
                              (claude-code--answer-control stdin line tools))
                             ((and (equal type "stream_event") top-level (not stopped-p))
+                             ;; A reply holding only thinking is retried by the CLI
+                             ;; within the same run. Its events are held back until a
+                             ;; visible block starts and dropped if none does, so
+                             ;; Autolith receives the retried reply instead.
                              (let* ((event      (gethash "event" line))
                                     (event-type (gethash "type" event)))
                                (when (equal event-type "message_start")
-                                 (setf message-id (gethash "id" (gethash "message" event))))
+                                 (setf held '() visible-p nil
+                                       pending-id (gethash "id" (gethash "message" event))))
+                               (when (and (equal event-type "content_block_start")
+                                          (not visible-p)
+                                          (not (member (gethash "type" (gethash "content_block" event))
+                                                       '("thinking" "redacted_thinking")
+                                                       :test #'equal)))
+                                 (setf visible-p  t
+                                       message-id pending-id)
+                                 (dolist (held-event (reverse held))
+                                   (emit (car held-event) (cdr held-event)))
+                                 (setf held '()))
                                (when (equal event-type "content_block_start")
                                  (claude-code--unprefix-tool event))
-                               (emit event-type event)
+                               (if visible-p
+                                   (emit event-type event)
+                                   (push (cons event-type event) held))
                                (when (equal event-type "message_stop")
-                                 (setf stopped-p t)
-                                 (close-writer))))
+                                 (if visible-p
+                                     (progn (setf stopped-p t)
+                                            (close-writer))
+                                     (setf held '())))))
                             ((and (equal type "assistant") top-level
                                   (equal (gethash "id" (gethash "message" line)) message-id))
                              ;; The final entry of the relayed reply is where the next
