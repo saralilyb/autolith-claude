@@ -126,13 +126,14 @@ the final DROP blocks."
 
 (defstruct claude-code-session
   "CLI session state of one Autolith conversation."
-  (id          (uuid4) :type string)
+  (id           (uuid4) :type string)
+  (conversation nil)
   ;; Final assistant entry of the last good request, where the next resumes.
-  (resume-uuid nil)
+  (resume-uuid  nil)
   ;; Message digests of that request.
-  (digests     #())
+  (digests      #())
   ;; Pump thread of the running request.
-  (thread      nil))
+  (thread       nil))
 
 (defvar *claude-code-sessions* (make-hash-table :test 'equal :synchronized t)
   "Conversation identifier to CLAUDE-CODE-SESSION.")
@@ -178,8 +179,17 @@ after each request, since the CLI replays sibling tool results of one tool_use."
   (merge-pathnames (format nil "~A.jsonl" session-id)
                    (claude-code--project-directory *claude-code-directory*)))
 
+(defun claude-code--placeholder-content-p (content)
+  "Return true when tool result CONTENT is exactly the placeholder reply."
+  (or (equal content *claude-code-placeholder*)
+      (and (claude-code--json-vector-p content)
+           (= (length content) 1)
+           (equal (gethash "type" (aref content 0)) "text")
+           (equal (gethash "text" (aref content 0)) *claude-code-placeholder*))))
+
 (defun claude-code--placeholder-entry-p (entry)
-  "Return true when transcript ENTRY is the CLI's placeholder tool result."
+  "Return true when transcript ENTRY is the CLI's placeholder tool result.
+The content must match exactly: Autolith's own tool results may quote it."
   (let* ((message (and (hash-table-p entry)
                        (equal (gethash "type" entry) "user")
                        (gethash "message" entry)))
@@ -188,8 +198,7 @@ after each request, since the CLI replays sibling tool results of one tool_use."
          (plusp (length content))
          (every (lambda (block)
                   (and (equal (gethash "type" block) "tool_result")
-                       (search *claude-code-placeholder*
-                               (argo:json-encode (gethash "content" block)))))
+                       (claude-code--placeholder-content-p (gethash "content" block))))
                 content))))
 
 (defun claude-code--drop-placeholders (session-id)
@@ -209,46 +218,149 @@ after each request, since the CLI replays sibling tool results of one tool_use."
                 (write-line raw out)))
             (rename-file temporary path)))))))
 
-(defun claude-code--write-transcript (session-id model history)
-  "Write HISTORY as the CLI transcript of SESSION-ID and return its pathname."
+
+;;;; -- Announcements --
+;;;;
+;;;; The CLI attaches its own context (environment, model, account, date) when
+;;;; the transcript it resumes has not announced the current value yet. A
+;;;; transcript written from Autolith's history announces nothing, so these
+;;;; blocks are recorded after each run and written back at the same message
+;;;; positions; the CLI then adds nothing and the prompt prefix is unchanged.
+
+(defun claude-code--announcement-path (conversation-id)
+  (merge-pathnames (format nil "announcements/~A.json" conversation-id)
+                   *claude-code-directory*))
+
+(defun claude-code--transcript-chain (session-id leaf-uuid)
+  "Return SESSION-ID's transcript entries from the root to LEAF-UUID."
+  (let ((path    (claude-code--transcript-path session-id))
+        (by-uuid (make-hash-table :test 'equal)))
+    (when (probe-file path)
+      (with-open-file (in path :external-format :utf-8)
+        (loop for raw = (read-line in nil)
+              while raw
+              do (let ((entry (ignore-errors (argo:json-decode raw))))
+                   (when (and (hash-table-p entry) (stringp (gethash "uuid" entry)))
+                     (setf (gethash (gethash "uuid" entry) by-uuid) entry))))))
+    (loop with chain = '()
+          for entry = (gethash leaf-uuid by-uuid)
+            then (gethash (gethash "parentUuid" entry) by-uuid)
+          repeat (hash-table-count by-uuid)
+          while entry
+          do (push entry chain)
+          finally (return chain))))
+
+(defun claude-code--rendered-attachment-p (entry)
+  (and (equal (gethash "type" entry) "attachment")
+       (claude-code--json-vector-p (gethash "rendered" entry))
+       (plusp (length (gethash "rendered" entry)))))
+
+(defun claude-code--chain-announcements (chain)
+  "Return (INDEX . ENTRY) for each rendered attachment in CHAIN, where INDEX
+counts the conversation messages before it. One assistant message may span
+several entries sharing its message id."
+  (let ((index 0) (message-id nil) (announcements '()))
+    (dolist (entry chain (nreverse announcements))
+      (let ((type (gethash "type" entry)))
+        (cond ((and (equal type "user") (not (eq (gethash "isMeta" entry) t)))
+               (incf index)
+               (setf message-id nil))
+              ((equal type "assistant")
+               (let ((id (gethash "id" (gethash "message" entry))))
+                 (unless (and id (equal id message-id))
+                   (incf index))
+                 (setf message-id id)))
+              ((claude-code--rendered-attachment-p entry)
+               (push (cons index entry) announcements)))))))
+
+(defun claude-code--record-announcements (session)
+  "Save the announcements on SESSION's resume chain with its request digests."
+  (let ((conversation (claude-code-session-conversation session))
+        (leaf         (claude-code-session-resume-uuid session)))
+    (when (and conversation leaf)
+      (let ((path (claude-code--announcement-path conversation))
+            (announcements (claude-code--chain-announcements
+                            (claude-code--transcript-chain (claude-code-session-id session) leaf))))
+        (ensure-directories-exist path)
+        (with-open-file (out path :direction :output :if-exists :supersede
+                                  :external-format :utf-8)
+          (write-string
+           (argo:json-encode
+            (jobj "digests"       (coerce (claude-code-session-digests session) 'vector)
+                  "announcements" (map 'vector (lambda (item)
+                                                 (jobj "index" (car item) "entry" (cdr item)))
+                                       announcements)))
+           out))
+        ;; The account context includes the login's email address.
+        (sb-posix:chmod (namestring path) #o600)
+        (length announcements)))))
+
+(defun claude-code--stored-announcements (conversation-id digests limit)
+  "Return CONVERSATION-ID's recorded (INDEX . ENTRY) announcements whose
+preceding messages still match DIGESTS, at most at index LIMIT."
+  (let* ((path   (claude-code--announcement-path conversation-id))
+         (stored (and (probe-file path)
+                      (ignore-errors (argo:json-decode (uiop:read-file-string
+                                                        path :external-format :utf-8))))))
+    (when (hash-table-p stored)
+      (let* ((old    (gethash "digests" stored))
+             (common (or (mismatch old digests :test #'equal)
+                         (min (length old) (length digests)))))
+        (loop for item across (gethash "announcements" stored)
+              for index = (gethash "index" item)
+              when (<= index (min common limit))
+                collect (cons index (gethash "entry" item)))))))
+
+(defun claude-code--write-transcript (session-id model history &optional announcements)
+  "Write HISTORY as the CLI transcript of SESSION-ID and return its pathname.
+ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
   (let* ((cwd    (string-right-trim "/" (namestring (truename *claude-code-directory*))))
-         (path   (merge-pathnames (format nil "~A.jsonl" session-id)
-                                  (claude-code--project-directory *claude-code-directory*)))
+         (path   (claude-code--transcript-path session-id))
          (parent :null))
     (ensure-directories-exist path)
     (with-open-file (out path :direction :output :if-exists :supersede
                               :external-format :utf-8)
-      (loop for message across history
-            for index from 0
-            for uuid    = (uuid4)
-            for role    = (gethash "role" message)
-            for content = (claude-code--copy (gethash "content" message)
-                                             :prefix-tool-names t)
-            do (write-line
-                (argo:json-encode
-                 (jobj "parentUuid"  parent
-                       "isSidechain" (argo:json-false)
-                       "type"        role
-                       "message"     (if (equal role "assistant")
-                                         (jobj "id"            (format nil "msg_autolith_~D" index)
-                                               "type"          "message"
-                                               "role"          "assistant"
-                                               "model"         model
-                                               "content"       content
-                                               "stop_reason"   (claude-code--stop-reason content)
-                                               "stop_sequence" :null
-                                               "usage"         (jobj "input_tokens" 0
-                                                                     "output_tokens" 0))
-                                         (jobj "role" role "content" content))
-                       "uuid"        uuid
-                       "timestamp"   (format nil "2026-01-01T00:00:~2,'0D.~3,'0DZ"
-                                             (mod (floor index 1000) 60) (mod index 1000))
-                       "userType"    "external"
-                       "cwd"         cwd
-                       "sessionId"   session-id
-                       "version"     *claude-code-transcript-version*))
-                out)
-               (setf parent uuid)))
+      (labels ((emit (entry)
+                 (let ((uuid (uuid4)))
+                   (setf (gethash "parentUuid" entry) parent
+                         (gethash "uuid" entry)       uuid
+                         (gethash "sessionId" entry)  session-id
+                         (gethash "cwd" entry)        cwd)
+                   (write-line (argo:json-encode entry) out)
+                   (setf parent uuid)))
+               (announce (predicate)
+                 (loop for (index . entry) in announcements
+                       when (funcall predicate index)
+                         do (emit entry))))
+        (loop for message across history
+              for index from 0
+              for role    = (gethash "role" message)
+              for content = (claude-code--copy (gethash "content" message)
+                                               :prefix-tool-names t)
+              do (announce (lambda (at) (= at index)))
+                 (emit
+                  (jobj "parentUuid"  :null
+                        "isSidechain" (argo:json-false)
+                        "type"        role
+                        "message"     (if (equal role "assistant")
+                                          (jobj "id"            (format nil "msg_autolith_~D" index)
+                                                "type"          "message"
+                                                "role"          "assistant"
+                                                "model"         model
+                                                "content"       content
+                                                "stop_reason"   (claude-code--stop-reason content)
+                                                "stop_sequence" :null
+                                                "usage"         (jobj "input_tokens" 0
+                                                                      "output_tokens" 0))
+                                          (jobj "role" role "content" content))
+                        "uuid"        ""
+                        "timestamp"   (format nil "2026-01-01T00:00:~2,'0D.~3,'0DZ"
+                                              (mod (floor index 1000) 60) (mod index 1000))
+                        "userType"    "external"
+                        "cwd"         cwd
+                        "sessionId"   session-id
+                        "version"     *claude-code-transcript-version*)))
+        (announce (lambda (at) (>= at (length history))))))
     path))
 
 
@@ -450,7 +562,10 @@ control requests. Record SESSION's resume point when the reply completed."
                    (member (gethash "subtype" result) '("success" "error_max_turns")
                            :test #'equal))
           (setf (claude-code-session-resume-uuid session) last-uuid
-                (claude-code-session-digests session)     digests))))))
+                (claude-code-session-digests session)     digests)
+          (handler-case (claude-code--record-announcements session)
+            (error (condition)
+              (warn "claude-code: announcements not recorded: ~A" condition))))))))
 
 
 ;;;; -- Request --
@@ -469,7 +584,7 @@ control requests. Record SESSION's resume point when the reply completed."
              (digests  (claude-code--digests
                         messages (or (gethash *claude-code-suffix-key* request) 0)))
              (live     (claude-code--continuation previous messages digests))
-             (session  (if live previous (make-claude-code-session)))
+             (session  (if live previous (make-claude-code-session :conversation conversation-id)))
              (resume   (claude-code-session-resume-uuid session))
              (launch   (cond (live :resume) ((> count 1) :replay) (t :new)))
              (id       (claude-code-session-id session))
@@ -483,7 +598,9 @@ control requests. Record SESSION's resume point when the reply completed."
                                            :external-format :utf-8)
             (write-string system out)))
         (when (eq launch :replay)
-          (claude-code--write-transcript id model (subseq messages 0 (1- count))))
+          (claude-code--write-transcript
+           id model (subseq messages 0 (1- count))
+           (claude-code--stored-announcements conversation-id digests (1- count))))
         (setf (claude-code-session-resume-uuid session) nil
               (gethash conversation-id *claude-code-sessions*) session)
         (let ((process (sb-ext:run-program
