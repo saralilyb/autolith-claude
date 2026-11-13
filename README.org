@@ -1,0 +1,36 @@
+#+title: autolith-claude
+
+Claude subscription providers for Autolith.
+
+* Meridian
+
+The =meridian= provider sends Anthropic Messages requests to a local
+[[https://github.com/rynfar/meridian][Meridian]] proxy, which runs them through the Claude Agent SDK on the
+logged-in subscription. It reuses Autolith's Anthropic client and changes
+only the transport:
+
+- endpoint =$AUTOLITH_MERIDIAN_URL/v1/messages=, default =http://127.0.0.1:3456=
+- =x-meridian-agent: passthrough=, so Autolith executes its own tools
+- =x-litellm-session-id= set to the conversation identifier, so each
+  conversation resumes one SDK session and its prompt cache
+- =MERIDIAN_API_KEY= when proxy authentication is on, else a placeholder
+- zero per-token price
+
+Models come from Meridian's =/v1/models= on =(models)=.
+
+** Setup
+
+Add to =~/.config/autolith/init.lisp=:
+
+#+begin_src lisp
+(asdf:load-asd #p"~/src/autolith/autolith-claude/autolith-claude.asd")
+(asdf:load-system "autolith-claude")
+#+end_src
+
+Then select a model:
+
+#+begin_src lisp
+(model "meridian/claude-opus-5-5")
+#+end_src
+
+=(auth "meridian")= reports Meridian's version, plan and account.
