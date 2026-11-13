@@ -88,6 +88,10 @@ Meridian itself holds the Claude login, so nothing is stored here."))
   (llm:make-model-price :input 0 :cache-read 0 :cache-write 0 :output 0
                         :source "Claude subscription via Meridian"))
 
+(defmethod al::provider-prompt-cache-lifetime ((provider meridian-provider))
+  "Meridian's Agent SDK sessions write the prompt cache with a one-hour lifetime."
+  3600)
+
 (defun meridian-request-headers (credentials conversation)
   "Return the headers for one Meridian Messages request.
 The conversation identifier keys Meridian's SDK session, so the rounds of one
