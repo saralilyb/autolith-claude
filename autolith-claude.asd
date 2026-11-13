@@ -8,4 +8,5 @@
                 :serial t
                 :components ((:file "package")
                              (:file "meridian")
-                             (:file "claude-code")))))
+                              (:file "claude-code")
+                              (:file "token-estimate")))))

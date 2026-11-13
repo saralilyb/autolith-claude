@@ -255,12 +255,16 @@ after each request, since the CLI replays sibling tool results of one tool_use."
 ;;;; -- Process --
 
 (defun claude-code--environment ()
-  "The CLI environment: no API key overrides and no implicit attachments."
-  (append (list "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "DISABLE_AUTOUPDATER=1")
+  "The CLI environment: no API key overrides, no auto-update, validated tool input."
+  (append (list "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "DISABLE_AUTOUPDATER=1"
+                ;; Fine-grained tool streaming skips the API's JSON validation
+                ;; of tool input, so long string arguments can arrive invalid.
+                "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=0")
           (remove-if (lambda (entry)
                        (some (lambda (prefix) (uiop:string-prefix-p prefix entry))
                              '("ANTHROPIC_" "CLAUDECODE" "CLAUDE_CODE_ENTRYPOINT"
-                               "CLAUDE_CODE_DISABLE_ATTACHMENTS")))
+                               "CLAUDE_CODE_DISABLE_ATTACHMENTS"
+                               "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING")))
                      (sb-ext:posix-environ))))
 
 (defun claude-code--system-text (request)
@@ -389,6 +393,7 @@ control requests. Record SESSION's resume point when the reply completed."
         (open-p    t)
         (stopped-p nil)
         (last-uuid nil)
+        (message-id nil)
         (result    nil)
         (timer     (sb-ext:make-timer (lambda () (ignore-errors (sb-ext:process-kill process 9)))
                                       :name "claude-code timeout" :thread t)))
@@ -414,15 +419,19 @@ control requests. Record SESSION's resume point when the reply completed."
                             ((and (equal type "stream_event") top-level (not stopped-p))
                              (let* ((event      (gethash "event" line))
                                     (event-type (gethash "type" event)))
+                               (when (equal event-type "message_start")
+                                 (setf message-id (gethash "id" (gethash "message" event))))
                                (when (equal event-type "content_block_start")
                                  (claude-code--unprefix-tool event))
                                (emit event-type event)
                                (when (equal event-type "message_stop")
                                  (setf stopped-p t)
                                  (close-writer))))
-                            ((and (equal type "assistant") top-level)
-                             ;; The final entry of the reply is where the next
-                             ;; request resumes.
+                            ((and (equal type "assistant") top-level
+                                  (equal (gethash "id" (gethash "message" line)) message-id))
+                             ;; The final entry of the relayed reply is where the next
+                             ;; request resumes. Later messages from an in-run retry
+                             ;; never reached Autolith.
                              (setf last-uuid (gethash "uuid" line)))
                             ((equal type "result")
                              (setf result line)
