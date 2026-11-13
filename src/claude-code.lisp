@@ -722,6 +722,10 @@ control requests. Record SESSION's resume point when the reply completed."
   (llm:make-model-price :input 0 :cache-read 0 :cache-write 0 :output 0
                         :source "Claude subscription via Claude Code"))
 
+(defmethod al::provider-prompt-cache-lifetime ((provider claude-code-provider))
+  "Claude Code writes its prompt cache with a one-hour lifetime."
+  3600)
+
 (defmethod llm::provider-request-object :around
     ((provider claude-code-provider) (projection llm:wire-request) (tools vector)
      &rest arguments &key &allow-other-keys)
