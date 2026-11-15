@@ -84,6 +84,8 @@ which only the ChatGPT and Grok subscriptions offer. With any other provider,
 - =open=, =find= and =click= through Firecrawl's =/v1/scrape=, with each page
   cached per conversation.
 
-The backends come from the Hermes agent profiles listed in
+The backends come from the Hermes =.env= files listed in
 =*web-backend-env-files*= (=SEARXNG_URL=, =FIRECRAWL_API_URL=,
-=FIRECRAWL_API_KEY=), read at call time and tried in order.
+=FIRECRAWL_API_KEY=), read at call time and tried in order. By default
+that is only =~/.hermes/.env=; set the variable in init.lisp to try other
+profiles first.

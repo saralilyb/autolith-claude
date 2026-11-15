@@ -8,10 +8,12 @@
 
 (in-package #:autolith-claude)
 
-(defparameter *web-backend-env-files* '()
+(defparameter *web-backend-env-files*
+  (list (merge-pathnames ".hermes/.env" (user-homedir-pathname)))
   "Hermes .env files naming SEARXNG_URL, FIRECRAWL_API_URL and FIRECRAWL_API_KEY,
-tried in order. Set it in init.lisp, for example to the .env files of profiles
-under ~/.hermes/profiles/.")
+tried in order: the default profile ~/.hermes/.env unless init.lisp sets other
+files, for example those of profiles under ~/.hermes/profiles/. Missing files are
+skipped.")
 
 (defparameter *web-result-counts* '(("short" . 5) ("medium" . 8) ("long" . 12)))
 
