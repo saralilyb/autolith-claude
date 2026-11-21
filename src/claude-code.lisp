@@ -785,9 +785,9 @@ Return the number of files deleted."
 (defmethod llm:provider-account-label ((provider claude-code-provider))
   "Claude subscription (Claude Code)")
 
-(defmethod al::provider-model-price ((provider claude-code-provider) configuration)
+(defmethod al::provider-model-price ((provider claude-code-provider) configuration &key usage)
   "Subscription usage has no per-token price."
-  (declare (ignore configuration))
+  (declare (ignore configuration usage))
   (llm:make-model-price :input 0 :cache-read 0 :cache-write 0 :output 0
                         :source "Claude subscription via Claude Code"))
 

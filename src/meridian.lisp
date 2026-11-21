@@ -82,9 +82,9 @@ Meridian itself holds the Claude login, so nothing is stored here."))
 (defmethod llm:provider-account-label ((provider meridian-provider))
   "Claude subscription (Meridian)")
 
-(defmethod al::provider-model-price ((provider meridian-provider) configuration)
+(defmethod al::provider-model-price ((provider meridian-provider) configuration &key usage)
   "Subscription usage has no per-token price; report zero instead of API list prices."
-  (declare (ignore configuration))
+  (declare (ignore configuration usage))
   (llm:make-model-price :input 0 :cache-read 0 :cache-write 0 :output 0
                         :source "Claude subscription via Meridian"))
 
