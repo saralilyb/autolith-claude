@@ -381,18 +381,54 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
 
 ;;;; -- Process --
 
+(defparameter *claude-code-environment*
+  '(;; Subscriptions meter `claude -p`'s default caller name, sdk-cli, about
+    ;; 2x heavier per token than a client's own name (anthropics/claude-code#97074).
+    ;; Off the sdk-* names the CLI offers its artifact tool, which stays off.
+    "CLAUDE_CODE_ENTRYPOINT=autolith" "CLAUDE_CODE_DISABLE_ARTIFACT=1"
+    ;; Fine-grained tool streaming skips the API's JSON validation of tool
+    ;; input, so long string arguments can arrive invalid.
+    "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=0"
+    ;; Autolith owns context, memory, instructions and compaction. The CLI's
+    ;; token reminder and memory notes would also move the cached prefix.
+    "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"
+    "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1" "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off"
+    "DISABLE_AUTO_COMPACT=1" "DISABLE_COMPACT=1" "ENABLE_TOOL_SEARCH=false"
+    ;; No telemetry, error reports, feature-flag fetches, session titles or
+    ;; self-updates; this also shortens each spawn.
+    "DISABLE_TELEMETRY=1" "DISABLE_ERROR_REPORTING=1"
+    "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC=1" "CLAUDE_CODE_DISABLE_TERMINAL_TITLE=1"
+    "DISABLE_FEEDBACK_COMMAND=1" "DISABLE_AUTOUPDATER=1")
+  "NAME=VALUE entries every CLI process gets, replacing inherited values.")
+
 (defun claude-code--environment ()
-  "The CLI environment: no API key overrides, no auto-update, validated tool input."
-  (append (list "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "DISABLE_AUTOUPDATER=1"
-                ;; Fine-grained tool streaming skips the API's JSON validation
-                ;; of tool input, so long string arguments can arrive invalid.
-                "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING=0")
-          (remove-if (lambda (entry)
-                       (some (lambda (prefix) (uiop:string-prefix-p prefix entry))
-                             '("ANTHROPIC_" "CLAUDECODE" "CLAUDE_CODE_ENTRYPOINT"
-                               "CLAUDE_CODE_DISABLE_ATTACHMENTS"
-                               "CLAUDE_CODE_ENABLE_FINE_GRAINED_TOOL_STREAMING")))
-                     (sb-ext:posix-environ))))
+  "The CLI environment: *CLAUDE-CODE-ENVIRONMENT* over the inherited one,
+without API keys or endpoint overrides, so requests use the subscription login."
+  (flet ((name (entry)
+           (subseq entry 0 (or (position #\= entry) (length entry)))))
+    (let ((set (mapcar #'name *claude-code-environment*)))
+      (append *claude-code-environment*
+              (remove-if (lambda (entry)
+                           (or (uiop:string-prefix-p "ANTHROPIC_" entry)
+                               (uiop:string-prefix-p "CLAUDECODE" entry)
+                               (member (name entry) set :test #'string=)))
+                         (sb-ext:posix-environ))))))
+
+(defun claude-code--reap-refresh-lock ()
+  "Remove the empty .oauth_refresh.lock a CLI that exited mid-refresh left in
+the login directory (anthropics/claude-code#95236). Every later request fails
+until it is gone. Only a lock past the CLI's 60 s stale window is removed, and
+rmdir refuses one with contents."
+  (let* ((configured (uiop:getenv "CLAUDE_CONFIG_DIR"))
+         (directory  (if (plusp (length configured))
+                         (uiop:ensure-directory-pathname configured)
+                         (merge-pathnames ".claude/" (user-homedir-pathname))))
+         (lock       (namestring (merge-pathnames ".oauth_refresh.lock" directory))))
+    (ignore-errors
+     (let ((stat (sb-posix:stat lock)))
+       (when (and (sb-posix:s-isdir (sb-posix:stat-mode stat))
+                  (> (- (sb-posix:time) (sb-posix:stat-mtime stat)) 60))
+         (sb-posix:rmdir lock))))))
 
 (defun claude-code--system-text (request)
   "Join the request's system blocks into one prompt."
@@ -412,7 +448,7 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
    (list "-p" "--output-format" "stream-json" "--verbose"
          "--input-format" "stream-json" "--include-partial-messages"
          "--model" model "--max-turns" "1" "--tools" ""
-         "--setting-sources=" "--strict-mcp-config"
+         "--setting-sources=" "--strict-mcp-config" "--disable-slash-commands"
          "--mcp-config" (argo:json-encode
                          (jobj "mcpServers"
                                (jobj *claude-code-tool-server*
@@ -710,6 +746,7 @@ Return the number of files deleted."
                                       conversation-id digests (1- count))))))
         (setf (claude-code-session-resume-uuid session) nil
               (gethash conversation-id *claude-code-sessions*) session)
+        (claude-code--reap-refresh-lock)
         (let ((process (sb-ext:run-program
                         *claude-executable*
                         (claude-code--arguments :model model :effort effort
