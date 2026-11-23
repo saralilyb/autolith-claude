@@ -401,13 +401,32 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
     "DISABLE_FEEDBACK_COMMAND=1" "DISABLE_AUTOUPDATER=1")
   "NAME=VALUE entries every CLI process gets, replacing inherited values.")
 
-(defun claude-code--environment ()
-  "The CLI environment: *CLAUDE-CODE-ENVIRONMENT* over the inherited one,
-without API keys or endpoint overrides, so requests use the subscription login."
+(defparameter *claude-code-fixed-thinking-models* '("claude-haiku-4-5")
+  "Models without adaptive thinking. Every other model is asked for summarized
+thinking, since Claude 4.7 and later omit the thinking text by default.")
+
+(defun claude-code--request-environment (model short-lived-p)
+  "NAME=VALUE entries for one request of MODEL. SHORT-LIVED-P conversations
+(child agents, inference frames) call in bursts and end, so their prompt cache
+is written for five minutes at 1.25x instead of the CLI's hour at 2x."
+  (append
+   (unless (member model *claude-code-fixed-thinking-models* :test #'equal)
+     (list (format nil "CLAUDE_CODE_EXTRA_BODY=~A"
+                   (argo:json-encode
+                    (jobj "thinking" (jobj "type" "adaptive" "display" "summarized"))))))
+   (when short-lived-p
+     (list "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"))))
+
+(defun claude-code--environment (&key model short-lived-p)
+  "The CLI environment: *CLAUDE-CODE-ENVIRONMENT* and the request's entries
+over the inherited environment, without API keys or endpoint overrides, so
+requests use the subscription login."
   (flet ((name (entry)
            (subseq entry 0 (or (position #\= entry) (length entry)))))
-    (let ((set (mapcar #'name *claude-code-environment*)))
-      (append *claude-code-environment*
+    (let* ((entries (append *claude-code-environment*
+                            (claude-code--request-environment model short-lived-p)))
+           (set     (mapcar #'name entries)))
+      (append entries
               (remove-if (lambda (entry)
                            (or (uiop:string-prefix-p "ANTHROPIC_" entry)
                                (uiop:string-prefix-p "CLAUDECODE" entry)
@@ -429,6 +448,61 @@ rmdir refuses one with contents."
        (when (and (sb-posix:s-isdir (sb-posix:stat-mode stat))
                   (> (- (sb-posix:time) (sb-posix:stat-mtime stat)) 60))
          (sb-posix:rmdir lock))))))
+
+(defparameter *claude-code-minimum-version* '(2 1 280)
+  "Oldest CLI known to keep the tool payload; older ones reply with title JSON.")
+
+(defvar *claude-code-checked-executables* (make-hash-table :test 'equal :synchronized t)
+  "Executables whose version was found sufficient.")
+
+(defun claude-code--check-version ()
+  "Signal an error once per executable when the CLI is older than
+*CLAUDE-CODE-MINIMUM-VERSION*."
+  (unless (gethash *claude-executable* *claude-code-checked-executables*)
+    (let* ((output  (uiop:run-program (list *claude-executable* "--version")
+                                      :output :string :ignore-error-status t))
+           (version (ignore-errors
+                     (mapcar #'parse-integer
+                             (uiop:split-string (subseq output 0 (position #\Space output))
+                                                :separator ".")))))
+      (when (and version
+                 (minusp (loop for have in version
+                               for need in *claude-code-minimum-version*
+                               unless (= have need) return (- have need)
+                               finally (return 0))))
+        (error "Claude Code ~{~A~^.~} at ~A is older than ~{~A~^.~}; update it with `claude update`."
+               version *claude-executable* *claude-code-minimum-version*))
+      (setf (gethash *claude-executable* *claude-code-checked-executables*) t))))
+
+(defparameter *claude-code-max-processes* 4
+  "CLI processes (about 250 MB each) running at once across conversations,
+child agents and inference frames. Further requests wait for a free slot.")
+
+(defvar *claude-code-process-lock* (sb-thread:make-mutex :name "claude-code processes"))
+(defvar *claude-code-process-freed* (sb-thread:make-waitqueue :name "claude-code processes"))
+(defvar *claude-code-process-count* 0
+  "CLI processes currently holding a slot.")
+
+(defun claude-code--acquire-process-slot ()
+  "Wait up to *CLAUDE-CODE-TIMEOUT* seconds for a free CLI process slot."
+  (let ((deadline (+ (get-internal-real-time)
+                     (* *claude-code-timeout* internal-time-units-per-second))))
+    (sb-thread:with-mutex (*claude-code-process-lock*)
+      (loop while (>= *claude-code-process-count* *claude-code-max-processes*)
+            do (let ((left (/ (- deadline (get-internal-real-time))
+                              internal-time-units-per-second)))
+                 (unless (plusp left)
+                   (error "No Claude Code process slot became free within ~A s."
+                          *claude-code-timeout*))
+                 (sb-thread:condition-wait *claude-code-process-freed*
+                                           *claude-code-process-lock*
+                                           :timeout left)))
+      (incf *claude-code-process-count*))))
+
+(defun claude-code--release-process-slot ()
+  (sb-thread:with-mutex (*claude-code-process-lock*)
+    (setf *claude-code-process-count* (max 0 (1- *claude-code-process-count*)))
+    (sb-thread:condition-broadcast *claude-code-process-freed*)))
 
 (defun claude-code--system-text (request)
   "Join the request's system blocks into one prompt."
@@ -539,15 +613,35 @@ rmdir refuses one with contents."
         (when (and (stringp name) (uiop:string-prefix-p prefix name))
           (setf (gethash "name" block) (subseq name (length prefix))))))))
 
-(defun claude-code--failure-text (result)
-  (if (hash-table-p result)
-      (let ((text   (gethash "result" result))
-            (errors (gethash "errors" result)))
-        (cond
-          ((and (stringp text) (plusp (length text))) text)
-          ((claude-code--json-vector-p errors) (format nil "~{~A~^; ~}" (coerce errors 'list)))
-          (t (format nil "Claude Code ended with ~A." (gethash "subtype" result)))))
-      "Claude Code exited without a response."))
+(defvar *claude-code-rate-limit* nil
+  "The rate_limit_info object of the CLI's latest rate_limit_event.")
+
+(defun claude-code--format-epoch (seconds)
+  "Return Unix time SECONDS as local YYYY-MM-DD HH:MM."
+  (multiple-value-bind (second minute hour day month year)
+      (decode-universal-time (+ (round seconds) 2208988800))
+    (declare (ignore second))
+    (format nil "~4,'0D-~2,'0D-~2,'0D ~2,'0D:~2,'0D" year month day hour minute)))
+
+(defun claude-code--limit-text (info)
+  "Describe a used-up plan window from rate_limit_info INFO, or return NIL."
+  (when (and (hash-table-p info) (equal (gethash "status" info) "rejected"))
+    (let ((reset (gethash "resetsAt" info)))
+      (format nil "Claude plan limit reached (~A window)~@[; it resets at ~A~]."
+              (or (gethash "rateLimitType" info) "usage")
+              (and (realp reset) (claude-code--format-epoch reset))))))
+
+(defun claude-code--failure-text (result &optional rate-limit)
+  (let ((limit (claude-code--limit-text rate-limit)))
+    (if (hash-table-p result)
+        (let ((text   (gethash "result" result))
+              (errors (gethash "errors" result)))
+          (format nil "~@[~A ~]~A" limit
+                  (cond
+                    ((and (stringp text) (plusp (length text))) text)
+                    ((claude-code--json-vector-p errors) (format nil "~{~A~^; ~}" (coerce errors 'list)))
+                    (t (format nil "Claude Code ended with ~A." (gethash "subtype" result))))))
+        (or limit "Claude Code exited without a response."))))
 
 (defun claude-code--pump (session process tools writer digests)
   "Relay the CLI's top-level stream events to WRITER as SSE and answer its
@@ -562,6 +656,7 @@ control requests. Record SESSION's resume point when the reply completed."
         (held       '())
         (visible-p  nil)
         (result    nil)
+        (rate-limit nil)
         (timer     (sb-ext:make-timer (lambda () (ignore-errors (sb-ext:process-kill process 9)))
                                       :name "claude-code timeout" :thread t)))
     (labels ((emit (type data)
@@ -619,6 +714,9 @@ control requests. Record SESSION's resume point when the reply completed."
                              ;; request resumes. Later messages from an in-run retry
                              ;; never reached Autolith.
                              (setf last-uuid (gethash "uuid" line)))
+                            ((equal type "rate_limit_event")
+                             (setf rate-limit                (gethash "rate_limit_info" line)
+                                   *claude-code-rate-limit* rate-limit))
                             ((equal type "result")
                              (setf result line)
                              (return)))))))
@@ -626,10 +724,11 @@ control requests. Record SESSION's resume point when the reply completed."
         (unless stopped-p
           (emit "error" (jobj "type" "error"
                               "error" (jobj "type" "api_error"
-                                            "message" (claude-code--failure-text result)))))
+                                            "message" (claude-code--failure-text result rate-limit)))))
         (close-writer)
         (ignore-errors (close stdin))
-        (sb-ext:process-wait process)
+        (unwind-protect (sb-ext:process-wait process)
+          (claude-code--release-process-slot))
         (ignore-errors (claude-code--drop-placeholders (claude-code-session-id session)))
         (ignore-errors (close stdout))
         (when (and stopped-p last-uuid result
@@ -705,7 +804,7 @@ Return the number of files deleted."
         (sb-debug:print-backtrace :stream out :count 60)
         (terpri out)))))
 
-(defun claude-code-open-stream (request conversation-id &key effort)
+(defun claude-code-open-stream (request conversation-id &key effort short-lived-p)
   "Run REQUEST through the CLI and return an SSE character stream."
   (let* ((messages (gethash "messages" request))
          (count    (length messages)))
@@ -747,38 +846,49 @@ Return the number of files deleted."
         (setf (claude-code-session-resume-uuid session) nil
               (gethash conversation-id *claude-code-sessions*) session)
         (claude-code--reap-refresh-lock)
-        (let ((process (sb-ext:run-program
-                        *claude-executable*
-                        (claude-code--arguments :model model :effort effort
-                                                :session-id id :launch launch
-                                                :resume-uuid resume
-                                                :system-file system-file)
-                        :wait nil :input :stream :output :stream :error nil
-                        :external-format :utf-8
-                        :directory (namestring *claude-code-directory*)
-                        :environment (claude-code--environment)))
-              (tools (claude-code--mcp-tools request)))
-          (let ((stdin (sb-ext:process-input process)))
-            (claude-code--send stdin
-                               (jobj "type" "control_request"
-                                     "request_id" (format nil "init-~A" (uuid4))
-                                     "request" (jobj "subtype" "initialize"
-                                                     "hooks" (jobj)
-                                                     "sdkMcpServers"
-                                                     (vector *claude-code-tool-server*))))
-            (claude-code--send stdin
-                               (jobj "type" "user"
-                                     "message" (jobj "role" "user"
-                                                     "content" (claude-code--copy
-                                                                (gethash "content"
-                                                                         (aref messages (1- count)))))
-                                     "parent_tool_use_id" :null)))
-          (multiple-value-bind (reader writer) (claude-code--pipe)
-            (setf (claude-code-session-thread session)
-                  (sb-thread:make-thread
-                   (lambda () (claude-code--pump session process tools writer digests))
-                   :name (format nil "claude-code ~A" conversation-id)))
-            reader))))))
+        (claude-code--check-version)
+        (claude-code--acquire-process-slot)
+        (let ((process nil) (started nil))
+          (unwind-protect
+               (let ((tools (claude-code--mcp-tools request)))
+                 (setf process (sb-ext:run-program
+                                *claude-executable*
+                                (claude-code--arguments :model model :effort effort
+                                                        :session-id id :launch launch
+                                                        :resume-uuid resume
+                                                        :system-file system-file)
+                                :wait nil :input :stream :output :stream :error nil
+                                :external-format :utf-8
+                                :directory (namestring *claude-code-directory*)
+                                :environment (claude-code--environment
+                                              :model model :short-lived-p short-lived-p)))
+                 (let ((stdin (sb-ext:process-input process)))
+                   (claude-code--send stdin
+                                      (jobj "type" "control_request"
+                                            "request_id" (format nil "init-~A" (uuid4))
+                                            "request" (jobj "subtype" "initialize"
+                                                            "hooks" (jobj)
+                                                            "sdkMcpServers"
+                                                            (vector *claude-code-tool-server*))))
+                   (claude-code--send stdin
+                                      (jobj "type" "user"
+                                            "message" (jobj "role" "user"
+                                                            "content" (claude-code--copy
+                                                                       (gethash "content"
+                                                                                (aref messages (1- count)))))
+                                            "parent_tool_use_id" :null)))
+                 (multiple-value-bind (reader writer) (claude-code--pipe)
+                   (setf (claude-code-session-thread session)
+                         (sb-thread:make-thread
+                          (lambda () (claude-code--pump session process tools writer digests))
+                          :name (format nil "claude-code ~A" conversation-id))
+                         started t)
+                   reader))
+            ;; The pump releases the slot; before it runs, release it here.
+            (unless started
+              (when process
+                (ignore-errors (sb-ext:process-kill process 9)))
+              (claude-code--release-process-slot))))))))
 
 
 ;;;; -- Provider --
@@ -858,13 +968,24 @@ continuity can ignore context that the next request omits."
                   (values request (max volatile 1)))
                 (call-next-method)))))))
 
+(defun claude-code--short-lived-p (conversation configuration)
+  "True for a child agent's conversation or an inference frame's trace."
+  (or (al::conversation-parent-identifier conversation)
+      (let ((path (al::conversation-pathname conversation)))
+        (and path
+             (uiop:subpathp path (al::configuration-inference-root configuration))
+             t))))
+
 (defmethod al::provider-open-response-stream
     ((provider claude-code-provider) (request hash-table) &key credentials conversation)
   "Run REQUEST through the Claude Code CLI and return its SSE stream."
   (declare (ignore credentials))
-  (let ((effort (setinka:config :reasoning-effort (llm:provider-configuration provider))))
-    (values (claude-code-open-stream request (al::conversation-identifier conversation)
-                                     :effort (and (stringp effort) effort))
+  (let* ((configuration (llm:provider-configuration provider))
+         (effort        (setinka:config :reasoning-effort configuration)))
+    (values (claude-code-open-stream
+             request (al::conversation-identifier conversation)
+             :effort        (and (stringp effort) effort)
+             :short-lived-p (ignore-errors (claude-code--short-lived-p conversation configuration)))
             200
             (make-hash-table :test 'equal))))
 
