@@ -1,6 +1,6 @@
 (defsystem "autolith-claude"
   :description "Claude subscription providers for Autolith."
-  :license "MIT"
+  :license "ISC"
   :version "0.1.0"
   :depends-on ((:require "sb-md5"))
   :serial t
