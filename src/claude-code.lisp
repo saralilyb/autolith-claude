@@ -1011,13 +1011,19 @@ continuity can ignore context that the next request omits."
 
 (defparameter *claude-code-models*
   (let ((efforts '("low" "medium" "high" "xhigh" "max")))
-    (loop for (name window) in '(("claude-opus-5-5"   1000000) ("claude-opus-5"     1000000)
-                                 ("claude-opus-4-8"   1000000) ("claude-sonnet-5-5" 1000000)
-                                 ("claude-sonnet-5"   1000000) ("claude-sonnet-4-6" 200000)
-                                 ("claude-fable-5-1"  1000000) ("claude-haiku-5-5"  1000000)
-                                 ("claude-haiku-4-5"  200000))
-          collect (list :name name :context-window window :reasoning-efforts efforts)))
-  "Models offered through the CLI, from Meridian's /v1/models on 2026-11-12.")
+    (loop for (name window model-efforts)
+            in '(("claude-opus-5-5"   1000000) ("claude-opus-5"     1000000)
+                 ("claude-opus-4-8"   1000000) ("claude-opus-4-7"   1000000)
+                 ("claude-opus-4-6"   1000000 ("low" "medium" "high" "max"))
+                 ("claude-sonnet-5-5" 1000000) ("claude-sonnet-5"   1000000)
+                 ("claude-sonnet-4-6" 200000)
+                 ("claude-fable-5-2"  1000000) ("claude-fable-5-1"  1000000)
+                 ("claude-fable-5"    1000000)
+                 ("claude-haiku-5-5"  1000000) ("claude-haiku-4-5"  200000))
+          collect (list :name name :context-window window
+                        :reasoning-efforts (or model-efforts efforts))))
+  "Models offered through the CLI, from its initialize response on 2026-11-28.
+Mythos models are left out: Anthropic grants them per organization.")
 
 (al::register-provider
  "claude-code"
