@@ -21,12 +21,12 @@
 ;;;; restart, compaction, edits) starts a fresh session from a transcript
 ;;;; written from Autolith's own history.
 
-(defparameter *claude-executable*
+(defvar *claude-executable*
   (or (uiop:getenv "AUTOLITH_CLAUDE_EXECUTABLE")
       (namestring (merge-pathnames ".local/bin/claude" (user-homedir-pathname))))
   "The Claude Code CLI.")
 
-(defparameter *claude-code-directory*
+(defvar *claude-code-directory*
   (merge-pathnames ".cache/autolith-claude/" (user-homedir-pathname))
   "Working directory of CLI processes. It holds the system prompt files; the
 CLI keeps transcripts under ~/.claude/projects/.")
@@ -34,7 +34,7 @@ CLI keeps transcripts under ~/.claude/projects/.")
 (defparameter *claude-code-tool-server* "al"
   "Name of the in-process MCP server carrying Autolith's tools.")
 
-(defparameter *claude-code-timeout* 1800
+(defvar *claude-code-timeout* 1800
   "Seconds one CLI process may run before it is killed.")
 
 (defparameter *claude-code-transcript-version* "2.1.321"
@@ -512,7 +512,7 @@ rmdir refuses one with contents."
                version *claude-executable* *claude-code-minimum-version*))
       (setf (gethash *claude-executable* *claude-code-checked-executables*) t))))
 
-(defparameter *claude-code-max-processes* 4
+(defvar *claude-code-max-processes* 4
   "CLI processes (about 250 MB each) running at once across conversations,
 child agents and inference frames. Further requests wait for a free slot.")
 
@@ -713,7 +713,7 @@ which no retry within minutes fixes."
                    https://claude.ai/settings/usage. ~A" text)
       text))
 
-(defparameter *claude-code-extra-usage* :notify
+(defvar *claude-code-extra-usage* :notify
   "What to do when the CLI reports the account drawing paid extra usage
 (isUsingOverage) because a plan window is used up: :allow runs on, :notify warns
 once per window, :stop refuses requests until the window resets.")
@@ -862,7 +862,7 @@ control requests. Record SESSION's resume point when the reply completed."
 ;;;; so transcripts, system prompt files and announcement records pile up.
 ;;;; Their prompt cache lives one hour; after a few days they only cost disk.
 
-(defparameter *claude-code-retention-days* 3
+(defvar *claude-code-retention-days* 3
   "Days an untouched CLI transcript, system prompt or announcement record is kept.")
 
 (defvar *claude-code-last-prune* 0

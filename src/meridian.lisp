@@ -8,7 +8,7 @@
 ;;;; parsing and changes only the transport: the endpoint, the headers that
 ;;;; select Meridian's passthrough adapter and session, and the credentials.
 
-(defparameter *meridian-base-url*
+(defvar *meridian-base-url*
   (or (uiop:getenv "AUTOLITH_MERIDIAN_URL") "http://127.0.0.1:3456")
   "Base URL of the Meridian proxy, without a trailing slash.")
 

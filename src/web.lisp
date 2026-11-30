@@ -9,7 +9,7 @@
 
 (in-package #:autolith-claude)
 
-(defparameter *web-backend-env-files*
+(defvar *web-backend-env-files*
   (list (merge-pathnames ".hermes/.env" (user-homedir-pathname)))
   "KEY=value files naming SEARXNG_URL, FIRECRAWL_API_URL and FIRECRAWL_API_KEY,
 tried in order after the process environment. The default is the Hermes Agent
