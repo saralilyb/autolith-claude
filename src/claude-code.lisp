@@ -394,6 +394,9 @@ ANNOUNCEMENTS holds (INDEX . ENTRY) attachments written before message INDEX."
     "CLAUDE_CODE_DISABLE_ATTACHMENTS=1" "CLAUDE_CODE_DISABLE_AUTO_MEMORY=1"
     "CLAUDE_CODE_DISABLE_CLAUDE_MDS=1" "CLAUDE_CODE_TOTAL_TOKENS_REMINDER=off"
     "DISABLE_AUTO_COMPACT=1" "DISABLE_COMPACT=1" "ENABLE_TOOL_SEARCH=false"
+    ;; Files enter the conversation only through Autolith's tools, not because a
+    ;; turn mentions @path.
+    "CLAUDE_CODE_DISABLE_FILE_MENTIONS=1"
     ;; No telemetry, error reports, feature-flag fetches, session titles or
     ;; self-updates; this also shortens each spawn.
     "DISABLE_TELEMETRY=1" "DISABLE_ERROR_REPORTING=1"
@@ -417,21 +420,56 @@ is written for five minutes at 1.25x instead of the CLI's hour at 2x."
    (when short-lived-p
      (list "CLAUDE_CODE_PROMPT_CACHE_TTL=5m"))))
 
+(defparameter *claude-code-dropped-prefixes*
+  '("ANTHROPIC_" "CLAUDECODE" "CLAUDE_CODE_USE_" "AWS_" "AZURE_" "GOOGLE_" "GCLOUD_"
+    "CLOUDSDK_" "VERTEX_")
+  "Inherited names starting with these never reach the CLI: API keys and endpoint
+ overrides, the nested-session marker, and the Bedrock, Vertex and Foundry
+ backend switches with their cloud credentials, any of which would bill API usage
+ instead of the subscription.")
+
+(defparameter *claude-code-dropped-suffixes*
+  '("_KEY" "_TOKEN" "_SECRET" "_PASSWORD" "_CREDENTIALS")
+  "Inherited names ending in these never reach the CLI, except CLAUDE_CODE_*
+ ones (the login's CLAUDE_CODE_OAUTH_TOKEN). The CLI runs no tools of its own, so
+ other providers' keys and secret-manager tokens (OP_SERVICE_ACCOUNT_TOKEN,
+ BWS_ACCESS_TOKEN) have no use there.")
+
+(defun claude-code--default-config-directory-p (value)
+  "True when VALUE names the CLI's default ~/.claude. Exporting it as
+CLAUDE_CONFIG_DIR makes the CLI look for a different macOS Keychain item, so the
+login reads as signed out."
+  (let ((given    (ignore-errors (probe-file (uiop:ensure-directory-pathname value))))
+        (default  (ignore-errors (probe-file (merge-pathnames ".claude/" (user-homedir-pathname))))))
+    (and given default (equal given default))))
+
+(defun claude-code--inherited-p (entry)
+  "True when the inherited NAME=VALUE ENTRY may reach the CLI."
+  (let* ((split (or (position #\= entry) (length entry)))
+         (name  (subseq entry 0 split)))
+    (not (or (some (lambda (prefix) (uiop:string-prefix-p prefix name))
+                   *claude-code-dropped-prefixes*)
+             (and (not (uiop:string-prefix-p "CLAUDE_CODE_" name))
+                  (some (lambda (suffix) (uiop:string-suffix-p name suffix))
+                        *claude-code-dropped-suffixes*))
+             (and (string= name "CLAUDE_CONFIG_DIR")
+                  (claude-code--default-config-directory-p
+                   (subseq entry (min (1+ split) (length entry)))))))))
+
 (defun claude-code--environment (&key model short-lived-p)
   "The CLI environment: *CLAUDE-CODE-ENVIRONMENT* and the request's entries
-over the inherited environment, without API keys or endpoint overrides, so
-requests use the subscription login."
+over the inherited environment that CLAUDE-CODE--INHERITED-P admits, so requests
+use the subscription login and carry no other credentials."
   (flet ((name (entry)
            (subseq entry 0 (or (position #\= entry) (length entry)))))
     (let* ((entries (append *claude-code-environment*
                             (claude-code--request-environment model short-lived-p)))
            (set     (mapcar #'name entries)))
       (append entries
-              (remove-if (lambda (entry)
-                           (or (uiop:string-prefix-p "ANTHROPIC_" entry)
-                               (uiop:string-prefix-p "CLAUDECODE" entry)
-                               (member (name entry) set :test #'string=)))
-                         (sb-ext:posix-environ))))))
+              (remove-if-not (lambda (entry)
+                               (and (claude-code--inherited-p entry)
+                                    (not (member (name entry) set :test #'string=))))
+                             (sb-ext:posix-environ))))))
 
 (defun claude-code--reap-refresh-lock ()
   "Remove the empty .oauth_refresh.lock a CLI that exited mid-refresh left in
@@ -492,8 +530,10 @@ child agents and inference frames. Further requests wait for a free slot.")
             do (let ((left (/ (- deadline (get-internal-real-time))
                               internal-time-units-per-second)))
                  (unless (plusp left)
-                   (error "No Claude Code process slot became free within ~A s."
-                          *claude-code-timeout*))
+                   (error "No Claude Code process slot became free within ~A s: ~A of ~A ~
+                           slots busy. Raise ~S to run more CLI processes at once."
+                          *claude-code-timeout* *claude-code-process-count*
+                          *claude-code-max-processes* '*claude-code-max-processes*))
                  (sb-thread:condition-wait *claude-code-process-freed*
                                            *claude-code-process-lock*
                                            :timeout left)))
@@ -804,6 +844,24 @@ Return the number of files deleted."
         (sb-debug:print-backtrace :stream out :count 60)
         (terpri out)))))
 
+(defparameter *claude-code-foreign-model-prefixes*
+  '("gpt" "chatgpt" "gemini" "grok" "llama" "mistral" "qwen" "deepseek" "kimi" "glm")
+  "Model id prefixes of other vendors, refused before a CLI process starts.")
+
+(defun claude-code--foreign-model-p (model)
+  "True when MODEL is clearly another vendor's id (gpt-5.1, o3, vendor/name).
+The CLI would send it upstream on the subscription login and get a 404 on every
+retry. Ids containing claude, aliases and unknown names pass."
+  (and (stringp model)
+       (not (search "claude" model :test #'char-equal))
+       (let ((id (string-downcase model)))
+         (or (find #\/ id)
+             (some (lambda (prefix) (uiop:string-prefix-p prefix id))
+                   *claude-code-foreign-model-prefixes*)
+             (and (> (length id) 1)
+                  (char= (char id 0) #\o)
+                  (digit-char-p (char id 1)))))))
+
 (defun claude-code-open-stream (request conversation-id &key effort short-lived-p)
   "Run REQUEST through the CLI and return an SSE character stream."
   (let* ((messages (gethash "messages" request))
@@ -813,6 +871,9 @@ Return the number of files deleted."
       (ignore-errors (claude-code--log-rejected-request request conversation-id))
       (error "Claude Code requests must end with a user message (logged in ~A)."
              (merge-pathnames "rejected-requests.log" *claude-code-directory*)))
+    (when (claude-code--foreign-model-p (gethash "model" request))
+      (error "~A is not a Claude model; the claude-code provider serves only Claude."
+             (gethash "model" request)))
     (let ((previous (gethash conversation-id *claude-code-sessions*)))
       (when previous
         (claude-code--await previous))

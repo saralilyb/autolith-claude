@@ -61,9 +61,13 @@ control protocol over its stdio:
 - =(reasoning-effort)= is passed as =--effort=. Models with adaptive thinking
   are asked for summarized thinking, which Claude 4.7 and later omit by default.
 - The CLI calls itself =autolith= instead of =sdk-cli=, which subscriptions
-  meter about 2x heavier per token. Its memory, CLAUDE.md files, compaction,
-  tool search, telemetry and feature-flag fetches are off
-  (=*claude-code-environment*=).
+  meter about 2x heavier per token. Its memory, CLAUDE.md files, =@file=
+  mentions, compaction, tool search, telemetry and feature-flag fetches are
+  off (=*claude-code-environment*=).
+- The CLI inherits no API keys, tokens or cloud backend settings other than its
+  own login (=*claude-code-dropped-prefixes*=, =*claude-code-dropped-suffixes*=),
+  so every request runs on the subscription. Another vendor's model id is
+  refused before a CLI process starts.
 - Child agents and inference frames write the prompt cache for five minutes;
   other conversations keep the CLI's one hour.
 - At most =*claude-code-max-processes*= (4) CLI processes run at once; further
