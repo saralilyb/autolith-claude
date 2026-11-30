@@ -98,15 +98,21 @@ every six hours.
 
 Autolith's =web.run= normally asks the model provider's own search endpoint,
 which only the ChatGPT and Grok subscriptions offer. With any other provider,
-=src/web.lisp= serves it from self-hosted backends instead:
+=src/web.lisp= serves it from self-hosted backends when one is configured:
 
 - =search_query= through SearXNG (=domains= become =site:= terms, =recency=
   becomes a time range),
 - =open=, =find= and =click= through Firecrawl's =/v1/scrape=, with each page
   cached per conversation.
 
-The backends come from the Hermes =.env= files listed in
-=*web-backend-env-files*= (=SEARXNG_URL=, =FIRECRAWL_API_URL=,
-=FIRECRAWL_API_KEY=), read at call time and tried in order. By default
-that is only =~/.hermes/.env=; set the variable in init.lisp to try other
-profiles first.
+Set =SEARXNG_URL=, =FIRECRAWL_API_URL= and, if your Firecrawl needs one,
+=FIRECRAWL_API_KEY= in Autolith's environment, or in a =KEY=value= file listed
+in =autolith-claude:*web-backend-env-files*=. Both are read at call time, the
+environment first. The file list defaults to Hermes Agent's =~/.hermes/.env=,
+so an existing Hermes setup is picked up as is. Either backend works on its
+own. With neither configured, =web.run= is left to Autolith.
+
+#+begin_src lisp
+(setf autolith-claude:*web-backend-env-files*
+      (list (merge-pathnames ".config/autolith/web.env" (user-homedir-pathname))))
+#+end_src

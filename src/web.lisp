@@ -2,18 +2,19 @@
 ;;;;
 ;;;; Autolith's web.run asks the model provider's own search endpoint, which
 ;;;; only the ChatGPT and Grok subscriptions have. For other providers it is
-;;;; served here: search_query by SearXNG, open/find/click by Firecrawl. The
-;;;; backends come from Hermes agent profiles, read at call time so the key
-;;;; is never copied.
+;;;; served here when a backend is configured: search_query by SearXNG,
+;;;; open/find/click by Firecrawl. Backend settings come from the process
+;;;; environment or from .env files, read at call time so a key is never
+;;;; copied. With no backend configured, web.run is left to Autolith.
 
 (in-package #:autolith-claude)
 
 (defparameter *web-backend-env-files*
   (list (merge-pathnames ".hermes/.env" (user-homedir-pathname)))
-  "Hermes .env files naming SEARXNG_URL, FIRECRAWL_API_URL and FIRECRAWL_API_KEY,
-tried in order: the default profile ~/.hermes/.env unless init.lisp sets other
-files, for example those of profiles under ~/.hermes/profiles/. Missing files are
-skipped.")
+  "KEY=value files naming SEARXNG_URL, FIRECRAWL_API_URL and FIRECRAWL_API_KEY,
+tried in order after the process environment. The default is the Hermes Agent
+profile ~/.hermes/.env, so an existing Hermes setup works unchanged. Missing
+files are skipped.")
 
 (defparameter *web-result-counts* '(("short" . 5) ("medium" . 8) ("long" . 12)))
 
@@ -38,20 +39,40 @@ skipped.")
             when (uiop:string-prefix-p (concatenate 'string name "=") line)
               return (string-trim " \"'" (subseq line (1+ (length name))))))))
 
+(defun web--sources ()
+  "Places backend settings are read from, in order."
+  (cons :environment *web-backend-env-files*))
+
+(defun web--value (source name)
+  "NAME's non-empty value in SOURCE, the process environment or a .env path."
+  (let ((value (if (eq source :environment)
+                   (uiop:getenv name)
+                   (web--env-value source name))))
+    (and (plusp (length value)) value)))
+
+(defun web--configured-p ()
+  "True when some source names a SearXNG or Firecrawl backend."
+  (some (lambda (source)
+          (or (web--value source "SEARXNG_URL")
+              (web--value source "FIRECRAWL_API_URL")))
+        (web--sources)))
+
 (defun web--call-backends (name function)
-  "Call FUNCTION with each backend's NAME value and the .env path until one
+  "Call FUNCTION with each source's NAME value and the source until one
 returns; signal the last failure when none does."
   (let ((failure nil))
-    (dolist (path *web-backend-env-files*)
-      (let ((base (web--env-value path name)))
+    (dolist (source (web--sources))
+      (let ((base (web--value source name)))
         (when base
           (handler-case (return-from web--call-backends
-                          (funcall function (string-right-trim "/" base) path))
+                          (funcall function (string-right-trim "/" base) source))
             (error (condition) (setf failure condition))))))
     (error 'al::tool-error
            :message (if failure
                         (format nil "~A backends failed: ~A" name failure)
-                        (format nil "No Hermes profile sets ~A." name))
+                        (format nil "~A is not set in the environment or in ~
+                                     autolith-claude:*web-backend-env-files*."
+                                name))
            :tool-name "web.run")))
 
 (defun web--ref (state prefix url)
@@ -98,8 +119,8 @@ returns; signal the last failure when none does."
       (setf (gethash url (web-state-pages state))
             (web--call-backends
              "FIRECRAWL_API_URL"
-             (lambda (base path)
-               (let* ((key  (web--env-value path "FIRECRAWL_API_KEY"))
+              (lambda (base source)
+                (let* ((key  (web--value source "FIRECRAWL_API_KEY"))
                       (body (dexador:post (format nil "~A/v1/scrape" base)
                                           :headers `(("Content-Type" . "application/json")
                                                      ,@(when key
@@ -170,10 +191,12 @@ returns; signal the last failure when none does."
 
 (defmethod al::tool-execute :around ((tool al::web-run-tool) (context al::tool-context)
                                      (arguments hash-table))
-  "Serve web.run locally when the provider has no search endpoint of its own."
+  "Serve web.run locally when the provider has no search endpoint of its own
+and a SearXNG or Firecrawl backend is configured."
   (let ((endpoint (string-right-trim
                    "/" (setinka:config :provider-endpoint (al::tool-context-configuration context)))))
-    (if (uiop:string-suffix-p endpoint "/responses")
+    (if (or (uiop:string-suffix-p endpoint "/responses")
+            (not (web--configured-p)))
         (call-next-method)
         (let* ((conversation (al::tool-context-conversation context))
                (state (or (gethash conversation *web-states*)
