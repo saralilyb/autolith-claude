@@ -683,6 +683,77 @@ child agents and inference frames. Further requests wait for a free slot.")
                     (t (format nil "Claude Code ended with ~A." (gethash "subtype" result))))))
         (or limit "Claude Code exited without a response."))))
 
+(defparameter *claude-code-error-patterns*
+  '(("billing_error"             "draw from your extra usage")
+    ("overloaded_error"          "overloaded" "API Error: 529")
+    ("rate_limit_error"          "API Error: 429" "rate_limit_error")
+    ("service_unavailable_error" "Connection error" "ECONNRESET" "ECONNREFUSED" "ETIMEDOUT"
+                                 "ENOTFOUND" "EAI_AGAIN" "ENETUNREACH" "EHOSTUNREACH"
+                                 "socket hang up" "fetch failed" "API Error: 502"
+                                 "API Error: 503" "API Error: 504"))
+  "Anthropic error types for CLI failure texts containing any of the strings,
+first match first. Autolith retries overloaded, rate limit and unavailable errors
+with backoff; the others end the turn.")
+
+(defun claude-code--error-type (text rate-limit)
+  "The Anthropic error type for a failed run with failure TEXT and the run's
+latest rate_limit_info RATE-LIMIT. A used-up plan window is plan_limit_reached,
+which no retry within minutes fixes."
+  (cond ((claude-code--limit-text rate-limit) "plan_limit_reached")
+        ((loop for (type . needles) in *claude-code-error-patterns*
+               when (some (lambda (needle) (search needle text :test #'char-equal)) needles)
+                 return type))
+        (t "api_error")))
+
+(defun claude-code--error-message (type text)
+  "TEXT, with what to do about it for error TYPE."
+  (if (equal type "billing_error")
+      (format nil "Claude refused this request and would bill it to extra usage, which this ~
+                   account cannot draw now. Check the plan and extra-usage settings at ~
+                   https://claude.ai/settings/usage. ~A" text)
+      text))
+
+(defparameter *claude-code-extra-usage* :notify
+  "What to do when the CLI reports the account drawing paid extra usage
+(isUsingOverage) because a plan window is used up: :allow runs on, :notify warns
+once per window, :stop refuses requests until the window resets.")
+
+(defvar *claude-code-extra-usage-notified* nil
+  "The resetsAt of the window *CLAUDE-CODE-EXTRA-USAGE* last warned about.")
+
+(defvar *claude-code-rate-limit-time* 0
+  "Universal time *CLAUDE-CODE-RATE-LIMIT* was received.")
+
+(defun claude-code--extra-usage-until (info)
+  "Unix time until which rate_limit_info INFO shows extra usage being drawn, or
+NIL. Without a reset time, five minutes from the report."
+  (when (and (hash-table-p info) (eq (gethash "isUsingOverage" info) t))
+    (let ((reset (gethash "resetsAt" info)))
+      (if (realp reset)
+          reset
+          (+ (- *claude-code-rate-limit-time* 2208988800) 300)))))
+
+(defun claude-code--observe-extra-usage (info)
+  "Warn once per window under :NOTIFY when INFO shows extra usage being drawn."
+  (let ((until (claude-code--extra-usage-until info)))
+    (when (and until
+               (eq *claude-code-extra-usage* :notify)
+               (not (eql until *claude-code-extra-usage-notified*)))
+      (setf *claude-code-extra-usage-notified* until)
+      (warn "Claude subscription is drawing paid extra usage until ~A. Set ~S to :stop ~
+             to refuse requests until then."
+            (claude-code--format-epoch until) '*claude-code-extra-usage*))))
+
+(defun claude-code--admit-extra-usage ()
+  "Refuse a request under :STOP while the latest report shows extra usage."
+  (let ((until (claude-code--extra-usage-until *claude-code-rate-limit*)))
+    (when (and until
+               (eq *claude-code-extra-usage* :stop)
+               (> until (- (get-universal-time) 2208988800)))
+      (error "Claude subscription is drawing paid extra usage until ~A, and ~S is :stop. ~
+              Set it to :allow to continue on extra usage."
+             (claude-code--format-epoch until) '*claude-code-extra-usage*))))
+
 (defun claude-code--pump (session process tools writer digests)
   "Relay the CLI's top-level stream events to WRITER as SSE and answer its
 control requests. Record SESSION's resume point when the reply completed."
@@ -755,16 +826,20 @@ control requests. Record SESSION's resume point when the reply completed."
                              ;; never reached Autolith.
                              (setf last-uuid (gethash "uuid" line)))
                             ((equal type "rate_limit_event")
-                             (setf rate-limit                (gethash "rate_limit_info" line)
-                                   *claude-code-rate-limit* rate-limit))
+                             (setf rate-limit                    (gethash "rate_limit_info" line)
+                                   *claude-code-rate-limit*      rate-limit
+                                   *claude-code-rate-limit-time* (get-universal-time))
+                             (claude-code--observe-extra-usage rate-limit))
                             ((equal type "result")
                              (setf result line)
                              (return)))))))
         (sb-ext:unschedule-timer timer)
         (unless stopped-p
-          (emit "error" (jobj "type" "error"
-                              "error" (jobj "type" "api_error"
-                                            "message" (claude-code--failure-text result rate-limit)))))
+          (let* ((text      (claude-code--failure-text result rate-limit))
+                 (type      (claude-code--error-type text rate-limit)))
+            (emit "error" (jobj "type" "error"
+                                "error" (jobj "type" type
+                                              "message" (claude-code--error-message type text))))))
         (close-writer)
         (ignore-errors (close stdin))
         (unwind-protect (sb-ext:process-wait process)
@@ -874,6 +949,7 @@ retry. Ids containing claude, aliases and unknown names pass."
     (when (claude-code--foreign-model-p (gethash "model" request))
       (error "~A is not a Claude model; the claude-code provider serves only Claude."
              (gethash "model" request)))
+    (claude-code--admit-extra-usage)
     (let ((previous (gethash conversation-id *claude-code-sessions*)))
       (when previous
         (claude-code--await previous))

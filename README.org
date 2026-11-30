@@ -73,6 +73,13 @@ control protocol over its stdio:
 - At most =*claude-code-max-processes*= (4) CLI processes run at once; further
   requests wait for a slot. =*claude-code-rate-limit*= holds the latest plan
   window report, and a request refused by a used-up window names its reset time.
+- Failures reach Autolith as Anthropic error types: overloaded, rate-limited and
+  network failures are retried with backoff. A used-up plan window
+  (=plan_limit_reached=) and a refusal to bill extra usage (=billing_error=)
+  end the turn (=*claude-code-error-patterns*=).
+- When the account starts drawing paid extra usage, =*claude-code-extra-usage*=
+  decides: =:notify= (default) warns once per window, =:stop= refuses requests
+  until the window resets, =:allow= runs on.
 
 Set =AUTOLITH_CLAUDE_EXECUTABLE= when =claude= is not =~/.local/bin/claude=.
 The CLI runs in =~/.cache/autolith-claude/=; its transcripts live under
