@@ -493,12 +493,19 @@ rmdir refuses one with contents."
 (defvar *claude-code-checked-executables* (make-hash-table :test 'equal :synchronized t)
   "Executables whose version was found sufficient.")
 
+(defun claude-code--probe (&rest arguments)
+  "Run a CLI check with the same directory and credential filtering as a turn."
+  (ensure-directories-exist *claude-code-directory*)
+  (uiop:run-program (cons *claude-executable* arguments)
+                    :directory *claude-code-directory*
+                    :environment (claude-code--environment)
+                    :output :string :error-output nil :ignore-error-status t))
+
 (defun claude-code--check-version ()
   "Signal an error once per executable when the CLI is older than
 *CLAUDE-CODE-MINIMUM-VERSION*."
   (unless (gethash *claude-executable* *claude-code-checked-executables*)
-    (let* ((output  (uiop:run-program (list *claude-executable* "--version")
-                                      :output :string :ignore-error-status t))
+    (let* ((output  (claude-code--probe "--version"))
            (version (ignore-errors
                      (mapcar #'parse-integer
                              (uiop:split-string (subseq output 0 (position #\Space output))
@@ -684,7 +691,8 @@ child agents and inference frames. Further requests wait for a free slot.")
         (or limit "Claude Code exited without a response."))))
 
 (defparameter *claude-code-error-patterns*
-  '(("billing_error"             "draw from your extra usage")
+  '(("authentication_error"      "not logged in" "please run /login")
+    ("billing_error"             "draw from your extra usage")
     ("overloaded_error"          "overloaded" "API Error: 529")
     ("rate_limit_error"          "API Error: 429" "rate_limit_error")
     ("service_unavailable_error" "Connection error" "ECONNRESET" "ECONNREFUSED" "ETIMEDOUT"
@@ -707,11 +715,14 @@ which no retry within minutes fixes."
 
 (defun claude-code--error-message (type text)
   "TEXT, with what to do about it for error TYPE."
-  (if (equal type "billing_error")
-      (format nil "Claude refused this request and would bill it to extra usage, which this ~
-                   account cannot draw now. Check the plan and extra-usage settings at ~
-                   https://claude.ai/settings/usage. ~A" text)
-      text))
+  (cond
+    ((equal type "authentication_error")
+     "Claude Code is signed out. Run `claude auth login` in the session that starts Autolith.")
+    ((equal type "billing_error")
+     (format nil "Claude refused this request and would bill it to extra usage, which this ~
+                  account cannot draw now. Check the plan and extra-usage settings at ~
+                  https://claude.ai/settings/usage. ~A" text))
+    (t text)))
 
 (defvar *claude-code-extra-usage* :notify
   "What to do when the CLI reports the account drawing paid extra usage
@@ -1138,12 +1149,21 @@ continuity can ignore context that the next request omits."
                    :session-id         (al::make-identifier))))
 
 (defun claude-code-authenticate (provider &key stream open-browser-p)
-  "Report the CLI's version; `claude login` owns the Claude login."
+  "Check the CLI login in the request environment without printing account data."
   (declare (ignore provider open-browser-p))
-  (let ((version (string-trim '(#\Space #\Newline)
-                              (uiop:run-program (list *claude-executable* "--version")
-                                                :output :string))))
-    (format (or stream *standard-output*) "~&Claude Code ~A at ~A~%" version *claude-executable*)
+  (multiple-value-bind (output stderr status)
+      (claude-code--probe "--setting-sources=" "auth" "status" "--json")
+    (declare (ignore stderr))
+    ;; The status JSON can include email and organization identifiers.
+    (let ((info (ignore-errors (argo:json-decode output))))
+      (unless (and (zerop status) (hash-table-p info)
+                   (eq (gethash "loggedIn" info) t))
+        (error 'al::authentication-error
+               :message (if (and (hash-table-p info)
+                                 (argo:json-false-p (gethash "loggedIn" info)))
+                            (claude-code--error-message "authentication_error" "")
+                            "Could not verify Claude Code login. Check `claude auth status`."))))
+    (format (or stream *standard-output*) "~&Claude Code is signed in.~%")
     "claude-code"))
 
 (defparameter *claude-code-models*

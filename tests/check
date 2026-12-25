@@ -1,0 +1,32 @@
+#!/bin/sh
+set -eu
+umask 077
+cd "$(dirname "$0")/.."
+scratch=$(mktemp -d "${TMPDIR:-/tmp}/autolith-claude.XXXXXXXX")
+trap 'rm -rf "$scratch"' EXIT
+mkdir -p "$scratch/config/autolith" "$scratch/data/autolith"
+cp tests/check.lisp "$scratch/config/autolith/init.lisp"
+
+# Reuse packaged images when present. Do not load private replay or user init.
+data=${XDG_DATA_HOME:-"$HOME/.local/share"}/autolith
+images="$scratch/data/autolith"
+if [ -f "$data/release-images" ] &&
+   [ -f "$data/active/autolith-active.core" ] &&
+   [ -f "$data/active/manifest.sexp" ] &&
+   [ -f "$data/recovery/autolith-recovery.core" ] &&
+   [ -f "$data/recovery/manifest.sexp" ]; then
+  for kind in active recovery; do
+    mkdir "$images/$kind"
+    cp "$data/$kind/autolith-$kind.core" "$data/$kind/manifest.sexp" "$images/$kind/"
+  done
+  cp "$data/release-images" "$images/"
+fi
+
+env -i PATH="$PATH" HOME="$scratch" LANG=en_US.UTF-8 \
+  XDG_CONFIG_HOME="$scratch/config" XDG_CONFIG_DIRS="$scratch/config" \
+  XDG_STATE_HOME="$scratch/state" XDG_DATA_HOME="$scratch/data" \
+  XDG_CACHE_HOME="$scratch/cache" AUTOLITH_TELEMETRY=off \
+  AUTOLITH_CLAUDE_EXECUTABLE="$PWD/tests/claude" \
+  ANTHROPIC_API_KEY=fixture AUTOLITH_CLAUDE_TEST_ROOT="$PWD/" \
+  autolith models > "$scratch/results"
+grep -Fx 'autolith-claude checks passed' "$scratch/results"

@@ -1,6 +1,7 @@
 #+title: autolith-claude
 
-Claude subscription providers for Autolith.
+Claude subscription providers for Autolith. Tested with Autolith 0.79.2
+and Claude Code 2.1.358.
 
 * Meridian
 
@@ -33,7 +34,8 @@ Then select a model:
 (model "meridian/claude-opus-5-5")
 #+end_src
 
-=(auth "meridian")= reports Meridian's version, plan and account.
+From a shell, =autolith auth meridian= reports Meridian's version, plan
+and account before opening Autolith.
 
 * Claude Code
 
@@ -92,13 +94,26 @@ every six hours.
 (model "claude-code/claude-opus-5-5")
 #+end_src
 
-=(auth "claude-code")= reports the CLI version.
+Run =claude auth login= in the desktop session that starts Autolith.
+From that shell, =autolith auth claude-code= checks the login before
+opening Autolith. It calls =claude auth status --json= with the same
+environment filtering and working directory as a request and displays
+only the result. This checks the launching process. An existing server
+started over SSH may have different Keychain access on macOS.
+
+Autolith 0.79.2's in-app sign-in picker treats custom providers as
+API key providers. Skip that prompt. Claude Code manages its own login.
 
 * Web search
 
-Autolith's =web.run= normally asks the model provider's own search endpoint,
-which only the ChatGPT and Grok subscriptions offer. With any other provider,
-=src/web.lisp= serves it from self-hosted backends when one is configured:
+Autolith normally offers =web.run= when a provider has a standalone
+search endpoint. For Claude Code, Meridian and other subscription
+providers without a Responses endpoint, =src/web.lisp= offers the tool
+when a backend is configured and the web search mode is =live=. For
+example, set ~AUTOLITH_WEB_SEARCH=live~ in the environment that starts
+the world. This also enables live access for native providers. Hosted
+search takes precedence. The local backends fetch live data and stay off
+in =cached= (the default), =indexed= and =disabled= modes.
 
 - =search_query= through SearXNG (=domains= become =site:= terms, =recency=
   becomes a time range),
@@ -116,3 +131,9 @@ own. With neither configured, =web.run= is left to Autolith.
 (setf autolith-claude:*web-backend-env-files*
       (list (merge-pathnames ".config/autolith/web.env" (user-homedir-pathname))))
 #+end_src
+
+* Checks
+
+Run =tests/check= with the packaged =autolith= on =PATH=. It uses a
+temporary home, a stub Claude CLI and Autolith's own tool registry and
+wire encoders. No subscription, live search service or account is needed.

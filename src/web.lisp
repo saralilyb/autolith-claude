@@ -2,7 +2,7 @@
 ;;;;
 ;;;; Autolith's web.run asks the model provider's own search endpoint, which
 ;;;; only the ChatGPT and Grok subscriptions have. For other providers it is
-;;;; served here when a backend is configured: search_query by SearXNG,
+;;;; served here in live mode with a configured backend: search_query by SearXNG,
 ;;;; open/find/click by Firecrawl. Backend settings come from the process
 ;;;; environment or from .env files, read at call time so a key is never
 ;;;; copied. With no backend configured, web.run is left to Autolith.
@@ -14,7 +14,7 @@
   "KEY=value files naming SEARXNG_URL, FIRECRAWL_API_URL and FIRECRAWL_API_KEY,
 tried in order after the process environment. The default is the Hermes Agent
 profile ~/.hermes/.env, so an existing Hermes setup works unchanged. Missing
-files are skipped.")
+or unreadable files are skipped.")
 
 (defparameter *web-result-counts* '(("short" . 5) ("medium" . 8) ("long" . 12)))
 
@@ -32,12 +32,16 @@ files are skipped.")
   "Conversation to WEB-STATE.")
 
 (defun web--env-value (path name)
-  (when (probe-file path)
-    (with-open-file (in path :external-format :utf-8)
-      (loop for line = (read-line in nil)
-            while line
-            when (uiop:string-prefix-p (concatenate 'string name "=") line)
-              return (string-trim " \"'" (subseq line (1+ (length name))))))))
+  ;; Search discovery also runs during ordinary channel startup.
+  (handler-case
+      (with-open-file (in path :external-format :utf-8 :if-does-not-exist nil)
+        (when in
+          (loop for line = (read-line in nil)
+                while line
+                when (uiop:string-prefix-p (concatenate 'string name "=") line)
+                  return (string-trim " \"'" (subseq line (1+ (length name)))))))
+    (file-error () nil)
+    (stream-error () nil)))
 
 (defun web--sources ()
   "Places backend settings are read from, in order."
@@ -50,12 +54,69 @@ files are skipped.")
                    (web--env-value source name))))
     (and (plusp (length value)) value)))
 
-(defun web--configured-p ()
-  "True when some source names a SearXNG or Firecrawl backend."
-  (some (lambda (source)
-          (or (web--value source "SEARXNG_URL")
-              (web--value source "FIRECRAWL_API_URL")))
-        (web--sources)))
+(defun web--configured-p (name)
+  "True when some source has a non-empty setting for NAME."
+  (some (lambda (source) (web--value source name)) (web--sources)))
+
+(defparameter *web-local-route* "autolith-claude:local-web"
+  "Internal route for web.run. Never send a provider request to a search backend.")
+
+(defun web--endpoint
+    (next provider &key (hosted-web-search-p
+                         (al::provider-request-hosted-web-search-p provider)))
+  "Offer the local route only where Autolith has no native search."
+  (or (funcall next provider :hosted-web-search-p hosted-web-search-p)
+      (and (not hosted-web-search-p)
+           (typep provider 'llm:subscription-provider)
+           (let ((config (llm:provider-configuration provider)))
+             (and config
+                  ;; These backends cannot enforce cached or indexed access.
+                  (eq (setinka:config :web-search-mode config) :live)
+                  (not (al::provider--standalone-web-search-base config))))
+           (or (web--configured-p "SEARXNG_URL")
+               (web--configured-p "FIRECRAWL_API_URL"))
+           *web-local-route*)))
+
+(defun web--local-declaration ()
+  "Keep Autolith's argument shapes and offer just the configured commands."
+  (let* ((schema (al::web-run-provider-schema))
+         (parameters (gethash "parameters" schema))
+         (properties (gethash "properties" parameters))
+         (commands (append (when (web--configured-p "SEARXNG_URL")
+                             '("search_query" "response_length"))
+                           (when (web--configured-p "FIRECRAWL_API_URL")
+                             '("open" "find" "click"))))
+         (selected (jobj)))
+    (when commands
+      (dolist (name commands)
+        (setf (gethash name selected) (gethash name properties)))
+      (setf (gethash "properties" parameters) selected
+            (gethash "description" schema)
+            "Access the web through the configured backends. Use result IDs or URLs as ref_id.")
+      schema)))
+
+(defun web--namespaces (next provider namespaces &rest options)
+  "Expand the lazy web.run declaration before non-Responses encoders use it."
+  (let ((selected (apply next provider namespaces options)))
+    (if (and (typep provider 'llm:subscription-provider)
+             (not (typep provider 'llm:responses-api-provider)))
+        (al::provider-request--map-web-run
+         selected
+         (lambda (tool)
+           (if (equal *web-local-route*
+                      (apply #'al::provider-standalone-web-search-endpoint provider options))
+               (web--local-declaration)
+               tool)))
+        selected)))
+
+(defun install-web-search ()
+  "Autolith 0.76+ checks the route at discovery and again before tool execution."
+  (loop for (name wrapper) in
+        '((al::provider-standalone-web-search-endpoint web--endpoint)
+          (al::provider-request-tool-namespaces web--namespaces))
+        do (when (sb-int:encapsulated-p name 'local-web)
+             (sb-int:unencapsulate name 'local-web))
+           (sb-int:encapsulate name 'local-web (symbol-function wrapper))))
 
 (defun web--call-backends (name function)
   "Call FUNCTION with each source's NAME value and the source until one
@@ -193,12 +254,11 @@ returns; signal the last failure when none does."
                                      (arguments hash-table))
   "Serve web.run locally when the provider has no search endpoint of its own
 and a SearXNG or Firecrawl backend is configured."
-  (let ((endpoint (string-right-trim
-                   "/" (setinka:config :provider-endpoint (al::tool-context-configuration context)))))
-    (if (or (uiop:string-suffix-p endpoint "/responses")
-            (not (web--configured-p)))
-        (call-next-method)
-        (let* ((conversation (al::tool-context-conversation context))
-               (state (or (gethash conversation *web-states*)
-                          (setf (gethash conversation *web-states*) (make-web-state)))))
-          (al::tool-success (web--run state arguments))))))
+  (if (equal (nth-value 1 (al::web--search-route context)) *web-local-route*)
+      (let* ((conversation (al::tool-context-conversation context))
+             (state (or (gethash conversation *web-states*)
+                        (setf (gethash conversation *web-states*) (make-web-state)))))
+        (al::tool-success (web--run state arguments)))
+      (call-next-method)))
+
+(install-web-search)
