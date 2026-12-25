@@ -1,0 +1,18 @@
+#!/bin/sh
+set -eu
+[ -z "${ANTHROPIC_API_KEY:-}" ]
+if [ "$*" = "--version" ]; then
+  touch checked-version
+  echo '2.1.358 (Claude Code)'
+  exit 0
+fi
+[ "$*" = "--setting-sources= auth status --json" ]
+[ -f checked-version ]
+case "$(cat "$HOME/login")" in
+  yes) echo '{"loggedIn":true,"email":"private@example.invalid"}' ;;
+  no) echo '{"loggedIn":false}' ;;
+  error) echo '{"loggedIn":true}'; exit 1 ;;
+  missing) echo '{}' ;;
+  string) echo '{"loggedIn":"true"}' ;;
+  invalid) echo 'private@example.invalid' ;;
+esac
