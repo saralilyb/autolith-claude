@@ -90,8 +90,13 @@ prompt files and announcement records untouched for
 =*claude-code-retention-days*= (3) are deleted in the background, at most
 every six hours.
 
+The model list comes from the CLI when the system loads: its initialize
+response names the models the login may use, including ones granted per
+organization, without running any inference. When the CLI cannot be asked,
+=*claude-code-fallback-models*= is registered instead.
+
 #+begin_src lisp
-(model "claude-code/claude-opus-5-5")
+(model "claude-code/claude-opus-5-6")
 #+end_src
 
 Run =claude auth login= in the desktop session that starts Autolith.

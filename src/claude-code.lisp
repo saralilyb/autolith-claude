@@ -1166,7 +1166,7 @@ continuity can ignore context that the next request omits."
     (format (or stream *standard-output*) "~&Claude Code is signed in.~%")
     "claude-code"))
 
-(defparameter *claude-code-models*
+(defparameter *claude-code-fallback-models*
   (let ((efforts '("low" "medium" "high" "xhigh" "max")))
     (loop for (name window model-efforts)
             in '(("claude-opus-5-6"   1000000) ("claude-opus-5-5"   1000000)
@@ -1180,8 +1180,112 @@ continuity can ignore context that the next request omits."
                  ("claude-haiku-5-5"  1000000) ("claude-haiku-4-5"  200000))
           collect (list :name name :context-window window
                         :reasoning-efforts (or model-efforts efforts))))
-  "Models offered through the CLI, from the initialize response of CLI 2.1.358
-on 2026-12-26. Mythos models are left out: Anthropic grants them per organization.")
+  "Models offered when the CLI cannot be asked, from the initialize response of
+CLI 2.1.358 on 2026-12-26.")
+
+(defparameter *claude-code-context-windows* '(("claude-haiku-4-5" . 200000))
+  "Context windows of models below 1M tokens. The initialize response names no
+windows.")
+
+(defparameter *claude-code-model-families* '("opus" "sonnet" "fable" "haiku")
+  "Picker order of model families; other families follow.")
+
+(defparameter *claude-code-discovery-unset*
+  '("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC" "DISABLE_TELEMETRY")
+  "Entries of *CLAUDE-CODE-ENVIRONMENT* left out of the model probe. With either
+set, the CLI lists only its five aliases instead of the account's models.")
+
+(defun claude-code--initialize-response (&key (timeout 20))
+  "Ask the CLI for its initialize control response, which lists the account's
+models without any inference. Return the decoded response, or NIL after
+TIMEOUT seconds."
+  (ensure-directories-exist *claude-code-directory*)
+  (let* ((process (sb-ext:run-program
+                   *claude-executable*
+                   '("-p" "--input-format" "stream-json" "--output-format" "stream-json"
+                     "--verbose" "--setting-sources=")
+                   :directory   (namestring *claude-code-directory*)
+                   :environment (remove-if (lambda (entry)
+                                             (member (subseq entry 0 (or (position #\= entry)
+                                                                         (length entry)))
+                                                     *claude-code-discovery-unset*
+                                                     :test #'string=))
+                                           (claude-code--environment))
+                   :input :stream :output :stream :error nil :wait nil))
+         (output  (sb-ext:process-output process))
+         (reader  (sb-thread:make-thread
+                   (lambda ()
+                     (loop for line = (read-line output nil)
+                           while line
+                           do (let ((message (ignore-errors (argo:json-decode line))))
+                                (when (and (hash-table-p message)
+                                           (equal (gethash "type" message) "control_response"))
+                                  (return (gethash "response" (gethash "response" message)))))))
+                   :name "claude-code initialize")))
+    (unwind-protect
+         (let ((input (sb-ext:process-input process)))
+           (write-line (argo:json-encode
+                        (jobj "type" "control_request" "request_id" "models"
+                              "request" (jobj "subtype" "initialize")))
+                       input)
+           (finish-output input)
+           (sb-thread:join-thread reader :timeout timeout :default nil))
+      ;; Ending the process also ends a reader still waiting for output.
+      (ignore-errors (sb-ext:process-kill process 15))
+      (ignore-errors (sb-ext:process-wait process))
+      (ignore-errors (sb-ext:process-close process)))))
+
+(defun claude-code--model-entry (model)
+  "Model metadata for one entry of the initialize response's model list, or NIL
+for the default entry and entries naming no Claude model. Aliases such as opus
+give their resolved model, and a date suffix is dropped."
+  (let ((name (gethash "resolvedModel" model)))
+    (when (and (stringp name) (uiop:string-prefix-p "claude-" name)
+               (not (equal (gethash "value" model) "default")))
+      (let* ((dated   (let ((start (- (length name) 9)))
+                        (and (plusp start)
+                             (char= (char name start) #\-)
+                             (every #'digit-char-p (subseq name (1+ start)))
+                             start)))
+             (name    (if dated (subseq name 0 dated) name))
+             ;; Models without effort levels (Haiku 4.5) still take the usual
+             ;; choices; the CLI ignores them there.
+             (efforts (or (and (eq (gethash "supportsEffort" model) t)
+                               (coerce (gethash "supportedEffortLevels" model) 'list))
+                          *claude-code-efforts*)))
+        (list :name              name
+              :description       (gethash "displayName" model)
+              :context-window    (or (cdr (assoc name *claude-code-context-windows*
+                                                 :test #'string=))
+                                     1000000)
+              :reasoning-efforts efforts)))))
+
+(defun claude-code--model< (a b)
+  "Picker order: by family, then newest version first."
+  (flet ((rank (name)
+           (or (position-if (lambda (family) (search (format nil "-~A-" family) name))
+                            *claude-code-model-families*)
+               (length *claude-code-model-families*))))
+    (let ((a (getf a :name)) (b (getf b :name)))
+      (if (= (rank a) (rank b))
+          (string> a b)
+          (< (rank a) (rank b))))))
+
+(defun claude-code-discover-models ()
+  "The models the CLI offers this login, including models granted per
+organization such as Mythos, or NIL when the CLI cannot be asked."
+  (let ((response (ignore-errors (claude-code--initialize-response))))
+    (when (hash-table-p response)
+      (sort (remove-duplicates
+             (remove nil (map 'list #'claude-code--model-entry
+                              (or (gethash "models" response) #())))
+             :key (lambda (entry) (getf entry :name)) :test #'string= :from-end t)
+            #'claude-code--model<))))
+
+(defparameter *claude-code-models*
+  (or (claude-code-discover-models) *claude-code-fallback-models*)
+  "Models registered for claude-code: the CLI's list when the system loads,
+otherwise *CLAUDE-CODE-FALLBACK-MODELS*.")
 
 (al::register-provider
  "claude-code"
